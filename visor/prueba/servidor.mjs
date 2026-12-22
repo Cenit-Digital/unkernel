@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Sirve dist/ con la política de contenido de producción y unas máquinas de prueba. Con MAQUINAS=id=ip:puerto,… pasa la
-// pantalla de verdad de cada una; sin nada, dos simuladas que mandan el saludo y la única imagen en un solo trozo.
+// pantalla de verdad de cada una (y con VIDEO=ip:puerto, su vídeo); sin nada, dos simuladas que mandan el saludo y la única imagen en un solo trozo.
 //   node prueba/servidor.mjs [puerto]
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -29,10 +29,20 @@ export function pantallaSimulada(w = 96, h = 60) {
   return Buffer.concat([Buffer.from("RFB 003.008\n"), Buffer.from([1, 1]), Buffer.alloc(4), inicio, nombre, marco, pixeles]);
 }
 
-/** `estado.caida`: la pantalla responde 502. `estado.peticiones`: las que ha recibido, con su método. */
-export function crearServidor({ maquinas, sesiones = true, estado = {} } = {}) {
+/** Un fotograma H.264 completo de 96x60, naranja y verde, como lo manda el servidor. */
+export function videoSimulado() {
+  const h264 = Buffer.from("AAAAAWdCwArZBifvARAAAAMAEAAAAwMg8SJkgAAAAAFoy4PLIAAAAWWIhArxGKAAIBscAARD44AAjVScnEYoAAhGRwABC+jgACbzJyddddPXXXXXT1111109deA=", "base64");
+  const cabeza = Buffer.alloc(9);
+  cabeza.writeUInt32BE(h264.length + 5);
+  cabeza[4] = 1;
+  return Buffer.concat([cabeza, h264]);
+}
+
+/** `video`: las máquinas lo ofrecen; `estado.sinVideo`: responde 502; `estado.videos`: las respuestas de vídeo abiertas. `estado.caida`: la pantalla responde 502. `estado.peticiones`: las que ha recibido, con su método. */
+export function crearServidor({ maquinas, sesiones = true, video = false, estado = {} } = {}) {
   estado.peticiones = [];
   estado.abiertas = 0;
+  estado.videos = new Set();
   const reales = new Map((maquinas ?? "").split(",").filter(Boolean).map((m) => m.split("=")));
   const ids = reales.size ? [...reales.keys()] : ["una", "otra"];
   const imagen = pantallaSimulada();
@@ -40,16 +50,21 @@ export function crearServidor({ maquinas, sesiones = true, estado = {} } = {}) {
     const ruta = new URL(req.url, "http://x").pathname;
     const enviar = (codigo, tipo, cuerpo) => res.writeHead(codigo, { "content-type": tipo, "content-security-policy": CSP, "x-content-type-options": "nosniff" }).end(cuerpo);
     estado.peticiones.push(`${req.method} ${ruta}`);
-    if (ruta === "/api/maquinas") return enviar(200, "application/json", JSON.stringify({ maquinas: ids.map((id) => ({ id, nombre: id[0].toUpperCase() + id.slice(1) })), sesiones }));
+    if (ruta === "/api/maquinas") return enviar(200, "application/json", JSON.stringify({ maquinas: ids.map((id) => ({ id, nombre: id[0].toUpperCase() + id.slice(1), video: !!video })), sesiones }));
     if (ruta === "/sesiones/") return enviar(200, TIPOS[".html"], "<!doctype html><title>Sesiones</title><body style='color:#fcfcfc;background:#141618'>Sesiones de prueba");
-    const id = /^\/api\/maquinas\/([a-z0-9-]+)\/pantalla$/.exec(ruta)?.[1];
+    const [, id, cual] = /^\/api\/maquinas\/([a-z0-9-]+)\/(pantalla|video)$/.exec(ruta) ?? [];
     if (id) {
-      if (estado.caida || !ids.includes(id)) return enviar(502, "application/json", "{}");
+      const esVideo = cual === "video";
+      if (estado.caida || (esVideo && (!video || estado.sinVideo)) || !ids.includes(id)) return enviar(502, "application/json", "{}");
       estado.abiertas++;
       res.on("close", () => estado.abiertas--);
       res.writeHead(200, { "content-type": "application/octet-stream", "cache-control": "no-store" });
-      if (!reales.size) return void res.write(imagen);
-      const [host, puerto] = reales.get(id).split(":");
+      if (esVideo) {
+        estado.videos.add(res);
+        res.on("close", () => estado.videos.delete(res));
+      }
+      if (!reales.size) return void res.write(esVideo ? videoSimulado() : imagen);
+      const [host, puerto] = (esVideo ? video : reales.get(id)).split(":");
       const origen = connect(Number(puerto), host).on("error", () => res.destroy());
       res.on("close", () => origen.destroy());
       return void origen.pipe(res);
@@ -63,5 +78,5 @@ export function crearServidor({ maquinas, sesiones = true, estado = {} } = {}) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const puerto = Number(process.argv[2] ?? 18090);
-  crearServidor({ maquinas: process.env.MAQUINAS }).listen(puerto, "127.0.0.1", () => console.log(`http://127.0.0.1:${puerto}/`));
+  crearServidor({ maquinas: process.env.MAQUINAS, video: process.env.VIDEO }).listen(puerto, "127.0.0.1", () => console.log(`http://127.0.0.1:${puerto}/`));
 }

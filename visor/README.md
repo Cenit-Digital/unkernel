@@ -27,6 +27,7 @@ MAQUINAS=mia=127.0.0.1:5977 node prueba/servidor.mjs
 
 - `GET /api/maquinas` → `{ "maquinas": [{ "id", "nombre" }], "sesiones": true }`.
 - `GET /api/maquinas/<id>/pantalla` → el flujo RFB de esa máquina, ya negociado por el servidor (bytes de bajada; el navegador no manda nada).
+- `GET /api/maquinas/<id>/video` → solo si la máquina trae `"video": true`: su escritorio en H.264 (el formato está en `src/video-hilo.js`), que descodifica el navegador. Si falla, la ventana usa `/pantalla`.
 - `/sesiones/` → la página de órdenes grabadas, si `sesiones` es cierto.
 
 ## Licencias

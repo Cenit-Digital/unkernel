@@ -6,6 +6,7 @@ import { DisplayIcon, PromptIcon } from "../../web/src/components/icons.tsx";
 import { createStore } from "../../web/src/core/index.ts";
 import { wm, wm$ } from "../../web/src/wm.ts";
 import { abrirPantalla } from "./pantalla.js";
+import { abrirVideo, hayVideo } from "./video.js";
 
 export interface App { meta: AppMeta; abrir(): void }
 type Estado = "conectando" | "vivo" | "cortado" | "parado";
@@ -36,7 +37,9 @@ function tamano(i: number): { w: number; h: number; x: number; y: number } {
 	return { w, h, x: Math.round((ancho - w) / 2) + i * 28, y: Math.round((alto - h) / 2) + i * 28 };
 }
 
-function appDeMaquina(m: { id: string; nombre: string }, i: number): App {
+interface Maquina { id: string; nombre: string; video?: boolean }
+
+function appDeMaquina(m: Maquina, i: number): App {
 	const id = `maquina-${m.id}`;
 	const meta: AppMeta = { id, title: m.nombre, glyph: DisplayIcon, colors: COLORES[i % COLORES.length] };
 	const caja = document.createElement("div");
@@ -68,14 +71,21 @@ function appDeMaquina(m: { id: string; nombre: string }, i: number): App {
 		if (cerrar || !visible || document.hidden) return;
 		clearTimeout(reintento);
 		if (estados$.get()[id] !== "cortado") poner("conectando", "Conectando…");
-		cerrar = abrirPantalla(lienzo, `/api/maquinas/${encodeURIComponent(m.id)}/pantalla`, {
-			alVer: () => poner("vivo"),
-			alCerrar: () => {
-				cerrar = null;
-				poner("cortado", "Sin imagen", `${m.nombre} no responde. Se vuelve a intentar cada pocos segundos.`);
-				reintento = setTimeout(conectar, REINTENTO_MS);
-			},
-		});
+		const url = `/api/maquinas/${encodeURIComponent(m.id)}`;
+		const alVer = () => poner("vivo");
+		// El vídeo sale de dentro de la máquina: si falla (arranque, escritorio caído), se mira por su pantalla.
+		const pantalla = () => {
+			cerrar = abrirPantalla(lienzo, `${url}/pantalla`, {
+				alVer,
+				alCerrar: () => {
+					cerrar = null;
+					poner("cortado", "Sin imagen", `${m.nombre} no responde. Se vuelve a intentar cada pocos segundos.`);
+					reintento = setTimeout(conectar, REINTENTO_MS);
+				},
+			});
+		};
+		if (m.video && hayVideo()) cerrar = abrirVideo(lienzo, `${url}/video`, { alVer, alCerrar: pantalla });
+		else pantalla();
 	};
 	const soltar = () => {
 		clearTimeout(reintento);
@@ -112,7 +122,7 @@ function appDeSesiones(): App {
 export async function cargar(): Promise<void> {
 	const r = await fetch("/api/maquinas", { cache: "no-store" });
 	if (!r.ok) throw new Error(`error ${r.status}`);
-	const j = (await r.json()) as { maquinas: { id: string; nombre: string }[]; sesiones?: boolean };
+	const j = (await r.json()) as { maquinas: Maquina[]; sesiones?: boolean };
 	const maquinas = j.maquinas.map(appDeMaquina);
 	apps$.set({ lista: [...maquinas, ...(j.sesiones ? [appDeSesiones()] : [])] });
 	// De la última a la primera: la primera queda encima y con el foco.
