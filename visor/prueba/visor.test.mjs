@@ -64,6 +64,46 @@ test("solo se mira: teclear y pulsar encima no manda nada", async (t) => {
   assert.ok(estado.peticiones.every((x) => x.startsWith("GET ")));
 });
 
+test("la imagen llena la ventana al maximizarla y al restaurarla", async (t) => {
+  const { pagina } = await abrir(t, { viewport: { width: 1920, height: 945 } });
+  await enDirecto(pagina, "Una");
+  const w = ventana(pagina, "Una — en directo");
+  const llena = async (minimo) => {
+    await pagina.waitForTimeout(700);
+    const [caja, lienzo] = await Promise.all([w.locator(".pantalla").boundingBox(), w.locator("canvas").boundingBox()]);
+    assert.deepEqual(lienzo, caja);
+    assert.ok(caja.width >= minimo, `ancho ${caja.width}`);
+  };
+  await llena(1300);
+  await w.getByRole("button", { name: "Maximizar" }).click();
+  await llena(1920);
+  await w.getByRole("button", { name: "Restaurar" }).click();
+  await llena(1300);
+});
+
+test("pantalla completa: desde la ventana, desde la barra y con doble clic", async (t) => {
+  const { pagina, errores } = await abrir(t);
+  await enDirecto(pagina, "Una");
+  const w = ventana(pagina, "Una — en directo"), entera = () => pagina.evaluate(() => {
+    const e = document.fullscreenElement;
+    return e ? [e.className, e.clientWidth === innerWidth && e.clientHeight === innerHeight] : null;
+  });
+  const cambia = async (accion, esperado) => {
+    await accion();
+    await pagina.waitForFunction((si) => !!document.fullscreenElement === si, !!esperado);
+    await pagina.waitForTimeout(300);
+    assert.deepEqual(await entera(), esperado);
+  };
+  const centro = () => pagina.mouse.dblclick(720, 400);
+  await cambia(() => w.getByRole("button", { name: "Pantalla completa de Una" }).click(), ["pantalla", true]);
+  await cambia(centro, null);
+  await cambia(() => pagina.locator("#dock").getByRole("button", { name: "Pantalla completa" }).click(), ["pantalla", true]);
+  await cambia(centro, null);
+  await cambia(centro, ["pantalla", true]);
+  assert.ok(estado.peticiones.every((x) => x.startsWith("GET ")));
+  assert.deepEqual(errores, []);
+});
+
 test("minimizada o cerrada no pide imagen, y al volver sigue en directo", async (t) => {
   const { pagina } = await abrir(t);
   await enDirecto(pagina, "Una");

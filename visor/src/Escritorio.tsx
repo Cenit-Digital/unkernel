@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // El escritorio: el gestor de ventanas de unkernel en su espacio de trabajo, y el panel de su tema KDE. Sale de
 // ../web/src/components/{App,Workspace,Dock,TopBar}.tsx y themes/kde/{Panel,Clock}.tsx, sin nada del kernel.
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { FullscreenIcon } from "../../web/src/components/icons.tsx";
 import { SnapPreview } from "../../web/src/components/SnapPreview.tsx";
 import { Window } from "../../web/src/components/Window.tsx";
@@ -10,7 +10,7 @@ import type { Store } from "../../web/src/core/index.ts";
 import { AppIcon, BIcon } from "../../web/src/themes/kde/icons.tsx";
 import { dockHides, isVisible, useWm, wm, wm$ } from "../../web/src/wm.ts";
 import { drawn, setTileRect, useWmFx } from "../../web/src/wmfx.ts";
-import { activar, apps$, elementoDe, estados$, type App } from "./maquinas.ts";
+import { activar, apps$, completa, estados$, puedeCompleta, type App } from "./maquinas.ts";
 
 /** Por debajo de este ancho cada ventana ocupa todo el espacio (Workspace.tsx COMPACT_PX). */
 const ESTRECHO = matchMedia("(max-width: 639.98px)");
@@ -59,13 +59,12 @@ function useApps() {
 	});
 }
 
-function Completa({ children, className }: { children?: ReactNode; className: string }) {
+function Completa() {
 	const foco = useWm((s) => s.focused);
-	const elemento = foco ? elementoDe(foco) : undefined;
 	if (!document.fullscreenEnabled) return null;
 	return (
-		<button type="button" className={className} aria-label="Pantalla completa" title="Pantalla completa" disabled={!elemento}
-			onMouseDown={sinFoco} onClick={() => void elemento?.requestFullscreen().catch(() => {})}>{children ?? <FullscreenIcon on={false} size={18} />}</button>
+		<button type="button" className="kde-applet ml-2 w-auto gap-2 px-2 text-[13px] disabled:opacity-40" disabled={!puedeCompleta(foco)}
+			onMouseDown={sinFoco} onClick={() => foco && completa(foco)}><FullscreenIcon on={false} size={18} />Pantalla completa</button>
 	);
 }
 
@@ -100,7 +99,7 @@ function Panel() {
 					))}
 				</div>
 				<span className="kde-applet pointer-events-none px-2 text-[13px]">Solo lectura</span>
-				<Completa className="kde-applet w-[34px] disabled:opacity-40" />
+				<Completa />
 				<span className="kde-applet kde-clock pointer-events-none">
 					<span className="kde-clock-time">{hora(ahora)}</span>
 					<span className="kde-clock-date">{ahora.toLocaleDateString("es-ES")}</span>

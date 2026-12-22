@@ -11,6 +11,8 @@
 .pantalla-lienzo { position: absolute; inset: 0; }
 /* Solo se mira: ni el puntero ni el dedo llegan al lienzo. */
 .pantalla-lienzo, .pantalla-lienzo * { pointer-events: none !important; cursor: default !important; }
+/* noVNC escribe el tamaño en el propio lienzo. */
+.pantalla-lienzo canvas { display: block; width: 100% !important; height: 100% !important; object-fit: contain; }
 .pantalla-aviso {
 	position: absolute; inset: 0; display: grid; place-content: center; gap: 4px; padding: 24px; text-align: center;
 	background: var(--k-view); color: var(--k-text);

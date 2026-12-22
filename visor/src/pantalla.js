@@ -82,7 +82,7 @@ export function abrirPantalla(destino, url, { alVer, alCerrar }) {
 	let abierta = true;
 	rfb.viewOnly = true;
 	rfb.focusOnClick = false;
-	rfb.scaleViewport = true;
+	// La escala la pone estilo.css: noVNC mide la caja al cambiar de tamaño, a mitad de la animación de maximizar, y se queda corta.
 	rfb.background = "transparent";
 	rfb.addEventListener("connect", () => {
 		canal.saludado = true;

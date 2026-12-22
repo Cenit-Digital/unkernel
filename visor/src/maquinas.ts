@@ -15,17 +15,24 @@ export const estados$ = createStore<Record<string, Estado>>({});
 
 const REINTENTO_MS = 3000;
 const TITULO = 28;
+const PROPORCION = 16 / 9;
 const COLORES: [string, string][] = [["#3daee9", "#1d6fa5"], ["#9b59b6", "#5e3370"], ["#1abc9c", "#0e6e5c"], ["#f67400", "#a34d00"]];
 const elementos = new Map<string, HTMLElement>();
 
-/** El elemento de la ventana con el foco que puede ir a pantalla completa. */
-export const elementoDe = (id: string): HTMLElement | undefined => elementos.get(id);
+/** Si esa ventana puede ir a pantalla completa: solo las de máquinas, y solo donde el navegador lo permite (Safari de iPhone no). */
+export const puedeCompleta = (id: string | null): boolean => document.fullscreenEnabled && !!id && elementos.has(id);
 
-/** La mayor ventana de proporción 16:10 que cabe con aire en el escritorio. */
+/** Pone la imagen de esa ventana en toda la pantalla, o la devuelve a su sitio. */
+export function completa(id: string): void {
+	if (document.fullscreenElement) void document.exitFullscreen();
+	else if (puedeCompleta(id)) void elementos.get(id)!.requestFullscreen().catch(() => {});
+}
+
+/** La mayor ventana de proporción 16:9 que cabe con aire en el escritorio. */
 function tamano(i: number): { w: number; h: number; x: number; y: number } {
 	const ancho = innerWidth, alto = innerHeight - 54;
-	const w = Math.round(Math.min(ancho * 0.92, (alto * 0.9 - TITULO) * 1.6, 1282));
-	const h = Math.round(w / 1.6) + TITULO;
+	const w = Math.round(Math.min(ancho * 0.94, (alto * 0.94 - TITULO) * PROPORCION, 1922));
+	const h = Math.round(w / PROPORCION) + TITULO;
 	return { w, h, x: Math.round((ancho - w) / 2) + i * 28, y: Math.round((alto - h) / 2) + i * 28 };
 }
 
@@ -44,6 +51,7 @@ function appDeMaquina(m: { id: string; nombre: string }, i: number): App {
 	const linea = document.createElement("span"), detalle = document.createElement("span");
 	aviso.append(linea, detalle);
 	caja.append(lienzo, aviso);
+	caja.addEventListener("dblclick", () => completa(id));
 	elementos.set(id, caja);
 
 	let cerrar: (() => void) | null = null;

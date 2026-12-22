@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // La barra de título Breeze de ../web/src/themes/kde/Titlebar.tsx, en español y sin menús de terminal.
 import type { MouseEvent, ReactNode } from "react";
-import { MetaIcon } from "../../web/src/components/icons.tsx";
+import { FullscreenIcon, MetaIcon } from "../../web/src/components/icons.tsx";
 import { AppIcon } from "../../web/src/themes/kde/icons.tsx";
 import type { WindowTitleProps } from "../../web/src/themes/types.ts";
 import { wm } from "../../web/src/wm.ts";
+import { completa, puedeCompleta } from "./maquinas.ts";
 
 const sinFoco = (e: MouseEvent<HTMLElement>) => e.preventDefault();
 
@@ -34,6 +35,11 @@ export function Titulo({ win, compact, fixed, closable, onTitleDown }: WindowTit
 			<header className="wm-strip flex flex-none items-center gap-2 px-3 select-none" onMouseDown={sinFoco}>
 				<span className="flex text-faint"><MetaIcon meta={win.meta} size={13} /></span>
 				<span className="min-w-0 flex-1 truncate text-[12px] text-muted">{win.title}</span>
+				{puedeCompleta(win.id) && (
+					<button type="button" className="-my-2 -mr-3 flex size-11 items-center justify-center" aria-label={`Pantalla completa de ${win.meta.title}`} onClick={() => completa(win.id)}>
+						<FullscreenIcon on={false} size={18} />
+					</button>
+				)}
 			</header>
 		);
 	}
@@ -42,6 +48,11 @@ export function Titulo({ win, compact, fixed, closable, onTitleDown }: WindowTit
 			<span className="kde-wicon"><AppIcon meta={win.meta} size={16} /></span>
 			<span className="wm-name kde-title-text">{win.title}</span>
 			<div className="kde-wbtns">
+				{puedeCompleta(win.id) && (
+					<button type="button" className="kde-wbtn grid place-items-center" aria-label={`Pantalla completa de ${win.meta.title}`} title="Pantalla completa" onClick={() => completa(win.id)}>
+						<FullscreenIcon on={false} size={14} />
+					</button>
+				)}
 				<Boton glifo="min" nombre="Minimizar" alPulsar={() => wm.minimize(win.id)} />
 				{!fixed && <Boton glifo={win.maximized ? "restore" : "max"} nombre={win.maximized ? "Restaurar" : "Maximizar"} alPulsar={() => wm.maximize(win.id)} />}
 				{closable && <Boton glifo="close" nombre="Cerrar" alPulsar={() => void wm.close(win.id)} />}
