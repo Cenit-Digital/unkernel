@@ -1,0 +1,7 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Solo lo nuestro (visor/ y su workflow): lo demás llega de pithings/unkernel con la sincronización diaria.",
+  "extends": ["local>Cenit-Digital/renovate-config"],
+  "forkProcessing": "enabled",
+  "includePaths": ["visor/**", ".github/workflows/visor.yml"]
+}

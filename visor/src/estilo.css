@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: MIT */
+/* Los estilos de unkernel y su tema KDE, y lo poco propio: la pantalla de una máquina dentro de su ventana. */
+@import "../../web/src/style.css";
+@source "../../web/src/components/Window.tsx";
+@source "../../web/src/components/Menu.tsx";
+@source "../../web/src/components/SnapPreview.tsx";
+@source "../../web/src/components/icons.tsx";
+@source "./";
+
+.pantalla { position: relative; width: 100%; height: 100%; overflow: hidden; background: #000; }
+.pantalla-lienzo { position: absolute; inset: 0; }
+/* Solo se mira: ni el puntero ni el dedo llegan al lienzo. */
+.pantalla-lienzo, .pantalla-lienzo * { pointer-events: none !important; cursor: default !important; }
+.pantalla-aviso {
+	position: absolute; inset: 0; display: grid; place-content: center; gap: 4px; padding: 24px; text-align: center;
+	background: var(--k-view); color: var(--k-text);
+}
+.pantalla-aviso[hidden] { display: none; }
+.pantalla-aviso > span:last-child { color: var(--k-text-inactive); }
+.marco { display: block; width: 100%; height: 100%; border: 0; background: var(--k-view); }
