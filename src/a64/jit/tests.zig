@@ -510,9 +510,8 @@ test "a64 jit: a run of grouped .4s FP ops behind the FP entry check matches the
 
 /// Bytes of the modules `m`'s CPU has installed.
 fn moduleBytes(m: *Machine) u64 {
-    const st = jitStats(m);
     var n: u64 = 0;
-    for (st.owner, st.size) |o, z| n += if (o != 0) z else 0;
+    for (jc.pool(m.cpu)) |e| n += if (e.owner != 0) e.size else 0;
     return n;
 }
 
@@ -1018,9 +1017,9 @@ test "a64 jit: a region whose grown module the host refuses keeps its code, clos
     try t.expectEqual(@as(u64, 1), st.exit_grows);
     try t.expectEqual(@as(u64, 1), st.frees);
     for ([_]u64{ 0x10000, 0x20000 }) |pc| {
-        const set = kwemu.blockSet(pc);
+        const set = ms[0].cpu.blockSet(pc);
         var found = false;
-        for (ms[0].cpu.priv.blocks[set..][0..kwemu.block_ways]) |*x| {
+        for (ms[0].cpu.blocks()[set..][0..kwemu.block_ways]) |*x| {
             if (x.pc == pc) found = x.jx.st >= jc.compiled;
         }
         try t.expect(found);
@@ -1103,6 +1102,205 @@ test "a64 jit: nursery resets and the tenured ring keep running the right code" 
     }
 }
 
+test "a64 jit: the largest struct kw_cpu runs and compiles like the default one" {
+    // One machine at a time: the slot pool is the wasm instance's.
+    var regs: [2]mach.Regs = undefined;
+    var compiles: [2]u64 = .{ 0, 0 };
+    for ([_]usize{ kwemu.cpu_size, kwemu.cpu_size_max }, 0..) |cpu_size, i| {
+        var m = try Machine.initCpuSize(t.allocator, 2 << 20, cpu_size);
+        defer m.deinit();
+        if (cpu_size != kwemu.cpu_size) m.cpu.grow();
+        chainProgram(&m, 6);
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1 << 30));
+        regs[i] = m.regs;
+        if (jc.enabled) compiles[i] = jitStats(&m).compiles;
+        if (cpu_size == kwemu.cpu_size) continue;
+        try t.expectEqual(@as(usize, 1 << 16), m.cpu.blocks().len);
+        if (!jc.enabled) continue;
+        try t.expectEqual(jc.npool_max, jc.pool(m.cpu).len);
+    }
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&regs[0]), std.mem.asBytes(&regs[1])));
+    try t.expectEqual(@as(u64, 6 * 19 * chain_adds), regs[1].x[3]);
+    try t.expectEqual(compiles[0], compiles[1]);
+    if (jc.enabled) try t.expect(compiles[1] > 0);
+}
+
+test "a64 jit: the last block of the largest block table is a region member like any other" {
+    if (!jc.enabled) return error.SkipZigTest;
+    var m = try Machine.initCpuSize(t.allocator, 2 << 20, kwemu.cpu_size_max);
+    defer m.deinit();
+    m.cpu.grow();
+    const blocks = m.cpu.blocks();
+    // One block per way of the last set, each a branch in the last word of
+    // its page, in a loop that x2 counts.
+    var pcs: [kwemu.block_ways]u64 = undefined;
+    var found: usize = 0;
+    var page: u64 = 0x20;
+    while (found < pcs.len) : (page += 1) {
+        const pc = (page << 12) + 0xffc;
+        if (m.cpu.blockSet(pc) != blocks.len - kwemu.block_ways) continue;
+        pcs[found] = pc;
+        found += 1;
+    }
+    const tail = pcs[0] - 0xffc - 0x1000;
+    for (pcs, 0..) |pc, k| {
+        m.code(pc & ~@as(u64, 0xfff), &.{svc});
+        std.mem.writeInt(u32, m.at(pc)[0..4], b(pc, if (k + 1 < pcs.len) pcs[k + 1] else tail), .little);
+    }
+    const iters = 2000;
+    const add_x3_1: u32 = 0x9100_0463;
+    const subs_x2_1: u32 = 0xf100_0442;
+    m.code(tail, &.{ add_x3_1, subs_x2_1, 0x5400_0000 | ((@as(u32, @truncate((pcs[0] -% (tail + 8)) >> 2)) & 0x7ffff) << 5) | 1, svc });
+    m.regs.x[2] = iters;
+    m.regs.pc = pcs[0];
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1 << 30));
+    try t.expectEqual(@as(u64, iters), m.regs.x[3]);
+    // Its index + 1 does not fit 16 bits.
+    const last = &blocks[blocks.len - 1];
+    try t.expect(std.mem.indexOfScalar(u64, &pcs, last.pc) != null);
+    const slot = jc.slotOf(last);
+    try t.expect(slot != 0);
+    try t.expect(std.mem.indexOfScalar(u32, &jc.pool(m.cpu)[slot - 1].members, @intCast(blocks.len)) != null);
+}
+
+/// -Dkwemu-cache-grow-after grows every cache that can after a fixed number of compiles, whatever these tests set up.
+const forced_growth = @import("kwemu_options").cache_grow_after != 0;
+
+/// A machine whose caches can grow from the default size to the largest. What
+/// they do not use yet holds a pattern: nothing may depend on what is there.
+fn growingMachine(mem: usize) !Machine {
+    const m = try Machine.initCpuSize(t.allocator, mem, kwemu.cpu_size_max);
+    const reserve: [*]u8 = @ptrCast(m.cpu);
+    @memset(reserve[kwemu.cpu_size .. kwemu.cpu_size_max - @sizeOf([kwemu.Grow.dropped_n]u32)], 0xa5);
+    return m;
+}
+
+test "a64 jit: caches that keep dropping what gets hot again grow, others stay" {
+    if (forced_growth) return error.SkipZigTest;
+    // A reserved size with the default's ring has nothing to grow for.
+    {
+        var m = try Machine.initCpuSize(t.allocator, 2 << 20, kwemu.cpu_size + (2 << 20));
+        defer m.deinit();
+        try t.expectEqual(kwemu.cpu_size + (2 << 20), m.cpu.cache_size);
+    }
+    // Rings of 512 slots (half the blocks a pass runs, so every pass compiles
+    // again what the ring dropped in the pass before) and of 65536 (all).
+    for ([_]u64{ 512, 65536 }) |ten| {
+        var ms: [2]Machine = .{ try growingMachine(2 << 20), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        const iters = 400;
+        for (&ms) |*m| {
+            chainProgram(m, iters);
+            shrinkArena(m, 600, ten);
+        }
+        try t.expectEqual(kwemu.cpu_size, ms[0].cpu.cache_size);
+        // In slices that end inside blocks: the switch comes in the middle of one.
+        while (true) {
+            const kt = ms[0].run(777);
+            const kr = ms[1].runRef(777);
+            try t.expectEqual(kr, kt);
+            try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            if (kr == mach.EV_SYSCALL) break;
+        }
+        try t.expectEqual(@as(u64, iters * 19 * chain_adds), ms[0].regs.x[3]);
+        if (!jc.enabled) continue;
+        const grown = ten == 512;
+        try t.expectEqual(if (grown) kwemu.cpu_size_max else kwemu.cpu_size, ms[0].cpu.cache_size);
+        try t.expectEqual(@as(usize, if (grown) 1 << 16 else 1 << 15), ms[0].cpu.blocks().len);
+        try t.expectEqual(if (grown) jc.npool_max else jc.npool_default, jc.pool(ms[0].cpu).len);
+        try t.expect(jitStats(&ms[0]).compiles > 0);
+    }
+}
+
+test "a64 jit: a ring that drops code nobody runs again does not grow the caches" {
+    if (!jc.enabled or forced_growth) return error.SkipZigTest;
+    var m = try growingMachine(4 << 20);
+    defer m.deinit();
+    // 400 pages, each a block that runs once: two windows of drops, and
+    // nothing comes back.
+    const add_x3_1: u32 = 0x9100_0463;
+    const pages = 400;
+    for (0..pages) |p| {
+        const va = 0x100000 + p * 4096;
+        m.code(va, &.{ add_x3_1, add_x3_1, add_x3_1, if (p + 1 < pages) b(va + 12, va + 4096) else svc });
+    }
+    m.regs.pc = 0x100000;
+    shrinkArena(&m, 600, 512);
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1 << 30));
+    try t.expectEqual(@as(u64, 3 * pages), m.regs.x[3]);
+    try t.expect(jitStats(&m).compiles >= pages - 1);
+    try t.expectEqual(kwemu.cpu_size, m.cpu.cache_size);
+}
+
+test "a64 jit: growing the caches between any two slices of a run changes nothing" {
+    if (forced_growth) return error.SkipZigTest;
+    for (1..9) |grow_at| {
+        var ms: [2]Machine = .{ try growingMachine(2 << 20), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| chainProgram(m, 6);
+        var slice: usize = 0;
+        while (true) : (slice += 1) {
+            if (slice == grow_at) ms[0].cpu.grow();
+            const kt = ms[0].run(777);
+            const kr = ms[1].runRef(777);
+            try t.expectEqual(kr, kt);
+            try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            if (kr == mach.EV_SYSCALL) break;
+        }
+        try t.expect(slice >= grow_at);
+        try t.expectEqual(kwemu.cpu_size_max, ms[0].cpu.cache_size);
+        try t.expectEqual(@as(u64, 6 * 19 * chain_adds), ms[0].regs.x[3]);
+        if (jc.enabled) try t.expect(jitStats(&ms[0]).compiles > 0);
+    }
+}
+
+test "a64 jit: caches whose reserve is lent out ask for it and grow once they have it" {
+    if (!jc.enabled or forced_growth) return error.SkipZigTest;
+    var ms: [2]Machine = .{ try growingMachine(2 << 20), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    const iters = 400;
+    for (&ms) |*m| {
+        chainProgram(m, iters);
+        shrinkArena(m, 600, 512);
+    }
+    ms[0].cpu.cache_hold = 1;
+    var asked_at: ?u64 = null;
+    var compiles_at_release: ?u64 = null;
+    while (true) {
+        const kt = ms[0].run(777);
+        const kr = ms[1].runRef(777);
+        try t.expectEqual(kr, kt);
+        try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        if (kr == mach.EV_SYSCALL) break;
+        if (compiles_at_release) |before| {
+            if (jitStats(&ms[0]).compiles > before) try t.expectEqual(kwemu.cpu_size_max, ms[0].cpu.cache_size);
+        }
+        if (ms[0].cpu.cache_hold == 0) continue;
+        // Held: nothing past the start is written, however often it asks.
+        try t.expectEqual(kwemu.cpu_size, ms[0].cpu.cache_size);
+        const reserve: [*]const u8 = @ptrCast(ms[0].cpu);
+        try t.expect(std.mem.allEqual(u8, reserve[kwemu.cpu_size .. kwemu.cpu_size_max - @sizeOf([kwemu.Grow.dropped_n]u32)], 0xa5));
+        if (ms[0].cpu.cache_ask == 0) continue;
+        asked_at = asked_at orelse ms[0].cpu.icount;
+        ms[0].cpu.cache_ask = 0;
+        // The caller frees the reserve a while after the first request. A
+        // snapshot restored right then (kw_host_reset) loses no request:
+        // the next compile that would install a module grows instead.
+        if (ms[0].cpu.icount > asked_at.? + 20 * 777) {
+            ms[0].cpu.cache_hold = 0;
+            ms[0].cpu.resetCache();
+            compiles_at_release = jitStats(&ms[0]).compiles;
+        }
+    }
+    try t.expect(asked_at != null);
+    try t.expectEqual(@as(u32, 0), ms[0].cpu.cache_hold);
+    try t.expectEqual(kwemu.cpu_size_max, ms[0].cpu.cache_size);
+    try t.expectEqual(@as(u64, iters * 19 * chain_adds), ms[0].regs.x[3]);
+}
+
 test "a64 jit: a block decoded again after a nursery reset goes on counting" {
     if (!jc.enabled) return error.SkipZigTest;
     var m = try Machine.init(t.allocator);
@@ -1114,8 +1312,8 @@ test "a64 jit: a block decoded again after a nursery reset goes on counting" {
     // The first chain page (one block) ran 5 times, each pass decoded anew
     // after a reset: 5 passes charged in all, not just the last pass.
     const pc: u64 = 0x40000;
-    const set = kwemu.blockSet(pc);
-    const blk = for (m.cpu.priv.blocks[set..][0..kwemu.block_ways]) |*x| {
+    const set = m.cpu.blockSet(pc);
+    const blk = for (m.cpu.blocks()[set..][0..kwemu.block_ways]) |*x| {
         if (x.pc == pc) break x;
     } else return error.TestUnexpectedResult;
     try t.expectEqual(@as(u32, 1000 - 5 * (chain_adds + 1)), blk.jx.st);
@@ -2576,7 +2774,7 @@ test "a64 jit: scalar fused FMADD at FP level 1: overflow, underflow, inexact ze
 }
 
 fn blockAt(m: *Machine, pc: u64) ?*kwemu.Block {
-    for (&m.cpu.priv.blocks) |*blk| if (blk.pc == pc and blk.n != 0) return blk;
+    for (m.cpu.blocks()) |*blk| if (blk.pc == pc and blk.n != 0) return blk;
     return null;
 }
 

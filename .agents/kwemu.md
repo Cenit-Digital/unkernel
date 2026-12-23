@@ -124,13 +124,68 @@ block is shaped is the ISA's (a64/tier.md).
   An interpreted self-loop that an interrupt ends still counts its passes
   towards the compile threshold (`loopDone`): under a stream of IPIs a hot
   loop otherwise never got compiled.
-- **Cache.** 32K block slots, 406K op slots (6.35 MiB of the 9 MiB
+- **Cache size.** The kernel chooses the size of `struct kw_cpu`
+  (`kw_cpu_init`; kernel.md, `kw.cache=`), from 9 MiB, which the caches
+  start with and everything in this file describes unless it says
+  otherwise, to 24 MiB, the kernel's default.
+  The arrays that grow lie after the fixed part of `Cpu`, at offsets
+  `Cpu.priv.lay` holds (`kwemu.Layout`: the block table first, at a fixed
+  offset, so that compiled code still names a block by a 24-bit offset
+  from the cpu; then the JIT's pool entries (`jc.PoolEntry`), the block
+  table's victims and the op arena). Compiled code takes the pool's
+  offset from the cpu it is emitted for, as a constant. `Layout.of` maps
+  a size to them:
+
+  | Size | Tenured ring | JIT slots | Block table | Nursery |
+  | --- | ---: | ---: | ---: | ---: |
+  | 9 MiB (the start) | 128K ops | 1024 | 32K blocks | 276K ops |
+  | 12 MiB | 256K | 2048 | 32K | 332K |
+  | 16 MiB | 256K | 2048 | 64K | 475K |
+  | 24 MiB | 512K | 4096 | 64K | 715K |
+
+  The ring is the largest power of two of ops within a third of the
+  size, with one slot per 128 ops of it; the block table doubles once,
+  at 16 MiB (a region names a member as a block index + 1 in 32 bits;
+  `blockSet` keeps its shift of 15, so only its mask is read from the
+  cpu); the rest is nursery, so a size between two rows only has
+  a larger nursery than the row before it. The exec TLB does not grow
+  (a64/performance.md, Exec TLB). The stubs of the largest pool are
+  always in the kernel's table.
+- **Growing caches.** The size `kw_cpu_init` gets is a maximum: the
+  caches start with the default's layout (`Cpu.cache_size`) and switch to
+  the reserved size's, once, when the program runs more hot code than the
+  ring holds (`kwemu.Grow`). The sign is regeneration: the ring remembers
+  every block it drops (`Cpu.dropped`: a tag of its pc and host address, 16K tags in the last 64
+  KiB of the reserved size) and counts the blocks copied to it that it
+  had dropped before; 64 of them within 256 drops set `Grow.due`, and
+  the next `compile` calls `Cpu.grow`. A compiler regenerates more than
+  half of what the ring drops, an interpreter, Node or `mj_step` a tenth
+  or less (a64/performance.md, Cache size). Every array after `Cpu`
+  moves or changes its length, so `grow` drops all decoded and compiled
+  code like `resetCache` and `run` looks its block up again; the block
+  table's countdowns go with it (a table that kept them would have to
+  split every set in place under the ops it then overwrites). Nothing
+  shrinks: the host cannot take the pages back from the guest's memory,
+  and only a full flush would free the modules. Each CPU decides for
+  itself, like everything else in its `struct kw_cpu`. Until a CPU
+  grows, kwemu writes only the default's bytes and the tags, so the
+  kernel lends the rest to the guest as a CMA area and sets
+  `Cpu.cache_hold`: `compile` then sets `cache_ask` instead of growing,
+  every time it is due, until the kernel has taken the area back and
+  cleared `cache_hold` (kw_emu.h, "Lending the reserve"; kernel.md).
+  The host commits memory for the rest only as the guest or the grown
+  caches write it. A reserved size whose ring is no
+  larger than the default's (10 and 11 MiB) is used in full from the
+  start, and without the JIT nothing reaches the ring, so the caches keep
+  the default's layout (a larger nursery was no faster: Cache, below).
+  `-Dkwemu-cache-grow-after=N` grows every CPU after N compiles
+  instead, for tests.
+- **Cache.** 32K block slots, 404K op slots (6.31 MiB of the 9 MiB
   `KW_CPU_SIZE`; the data TLBs past 1024 entries each, their fill log
   and the reverse map take 35K, the exec TLB past 256 sets and its fill
-  log 3K, the JIT's transfer cache about 2K, its FP levels 0.6K and its
-  page-window bookkeeping about 1.1K). The op
-  arena has a nursery (about 278K slots) where blocks are decoded and a
-  tenured ring (128K, `ten_default`) where a block's ops are copied when
+  log 3K, the JIT's transfer cache about 2K, its FP levels and page-window
+  bookkeeping 2K, region members as 32-bit indexes 2K). The op arena has a
+  nursery (about 276K slots) where blocks are decoded and a tenured ring (128K, `ten_default`) where a block's ops are copied when
   it is compiled (after its module is emitted and fits, so members cut
   from an overflowing module evict nothing; the checked entries' op
   numbers are patched in then). When the nursery fills, only its ops
@@ -143,10 +198,8 @@ block is shaped is the ISA's (a64/tier.md).
   good (ring position = number modulo size), so a module's member check never
   mistakes a later copy for the one it was emitted from. The table
   replaces the way with less countdown progress (compiled counts as most);
-  the survivor loses half its progress. Only kw_cpu_init, kw_set_isa and
-  kw_host_reset drop everything. Why so: a64/tier.md, The op arena. The
-  block table cannot grow past 64K entries (region members are u16 block
-  indexes); a larger nursery was no faster (measured beyond 320K ops;
+  the survivor loses half its progress. Only kw_cpu_init, kw_set_isa,
+  kw_host_reset and a cache that grows drop everything. Why so: a64/tier.md, The op arena. A larger nursery was no faster (measured beyond 320K ops;
   a64/performance.md, Tenured ring).
 - **FP** (`fpu.zig`). All five rounding modes and flags exact. RNE uses
   host-float fast paths with exact inexact detection. f64 FMA uses Boldo
@@ -220,8 +273,9 @@ while 2^16 was 12% slower and 2^19 (one boot) no better than 2^17. The
 Perl kernels (`work.pl 1`) compile about 1% of their time and moved only
 within their noise (about ±8%).
 
-**Slots.** kwemu owns 1024 stub functions in the function table: no
-table growth and no allocator. A stub returns "handed back at op 0", so
+**Slots.** kwemu owns 4096 stub functions in the function table, of
+which a CPU uses as many as its pool has entries (1024 until it grows;
+Cache size): no table growth and no allocator. A stub returns "handed back at op 0", so
 an empty slot is harmless. When all are in use a clock (second chance)
 evicts one. Slots are freed only from `run` between entries, never from
 inside compiled code. `kw_cpu_init` forgets slots without freeing them,
@@ -255,7 +309,7 @@ region left from.
   home (`compiled | member << 16 | pool entry`), and `run` enters it only
   there. A region may also hold copies of blocks whose home is elsewhere
   (guests): a member's code depends only on its decoded ops, so a copy is
-  exact while the block holds the same decode. `State.members` lists
+  exact while the block holds the same decode. `PoolEntry.members` lists
   both, `member_op` the low 16 bits of each member's op index.
 - **Membership.** When a block gets hot, `compile` takes it, the members
   of an open region of the same virtual page that has room (that region
@@ -331,8 +385,8 @@ region left from.
   On a hit where the budget covers the block and `I.poll` says nothing
   stops it, the code charges the block, names it in `cpu.jit.cur` and
   `cur_slot` and tail-calls its table index (`return_call_indirect`; the
-  table index is `State.slot_base + slot_off[i]`, the linker places the
-  stubs in no order; an index past 16 bits is not cached). Anything else
+  table index is the stub's, `tableSlot`: the linker places the stubs in
+  no order; an index past 16 bits is not cached). Anything else
   returns to `run`. A hit does not check the exec TLB: every event that
   could make an entry wrong clears it instead (`clearXfer`: `flushAll`
   and so every `kw_set_pgd`, `retireAll`, `flushRange` of a page in the
@@ -457,7 +511,7 @@ These imports exist only with `-Dkwemu-jit`. The kernel host is
 | `kw_host_jit_compile(ptr, len, slot, flags) -> i32` | Compile the module at `ptr` (imports `env.memory`, maybe `env.table`, exports `f`) synchronously with `new WebAssembly.Module` and `table.set` its `f` into `slot` (a BigInt for table64). 0 = installed, < 0 = failed (slot untouched, that block is never compiled), > 0 = installed, and the threshold of blocks decoded from now on is the built-in one times 2^(result - 1), at most one step up (`jit.ts`: 2 while its compiles are slow, else 1; kwemu.md When; the test host always 0). `flags` bit 0: `f(0, 0, 0, 0)` returns at once, and the host calls it once so V8 compiles it inside the compile window. |
 | `kw_host_jit_free(slot)` | Put back the stub that was there before the first compile, and drop the module. |
 
-kwemu's 1024 stubs are the last 1024 entries of the kernel's exported
+kwemu's 4096 stubs are the last 4096 entries of the kernel's exported
 `__indirect_function_table`, distinct in `vmlinux` and after the Binaryen
 lowering: check that again after changing link flags or Binaryen passes.
 `jit.ts` installs only into existing non-null slots, restores only slots
@@ -634,9 +688,10 @@ first-call compile). kwstorm + kwmmstress and kwtlb on 4 CPUs with the
 JIT: no errors, and each CPU still collects what it frees.
 
 **Sizes** (2026-11-23). `struct kw_cpu` with the JIT leaves 11,840 bytes
-of `KW_CPU_SIZE` spare, 3,312 in a `-Dkwemu-stats` build (`jc.State` is
-117,376 bytes, of them the 32 KiB emit buffer and `members` and
-`member_op` 64 KiB at 16 members; every block carries an 8-byte `jx`):
+of `KW_CPU_SIZE` spare, 3,312 in a `-Dkwemu-stats` build (`jc.State` and the
+default's 1024 pool entries were 117,376 bytes, of them the 32 KiB emit
+buffer and `members` and `member_op` 64 KiB at 16 members, 96 KiB since
+members are 32-bit block indexes; every block carries an 8-byte `jx`):
 check the headroom before growing JIT tables. A table can take its room
 from the op nursery instead, with no change to `KW_CPU_SIZE` or the ABI
 (a 32 KiB table costs 2048 ops; the data TLBs past 1024 entries,

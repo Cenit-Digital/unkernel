@@ -116,9 +116,9 @@ syscall restarts; a vfork child only once it has exec'd or exited,
 which its parent waits for where it cannot park), kernel threads at
 their kw_park_point(), kwparkd last. Between the two phases,
 work under way finishes first: kwparkd waits up to HZ/2 for every
-workqueue worker to be idle, so that a worker in the middle of an item
-(a netns teardown's cleanup_net()) is not left waiting for kernel
-threads that have parked.
+workqueue worker and kthread_worker to be idle, so that a worker in the
+middle of an item (a netns teardown's cleanup_net()) is not left
+waiting for kernel threads that have parked.
 At the consistent point (every task parked, every other CPU
 checked in at idle) the host gets wasm_snapshot_point() and copies the
 memory, optionally after drop_caches(). Every task then resumes on a
@@ -177,7 +177,7 @@ Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/Kbuild                         |    1 +
- arch/wasm/Kconfig                        |  119 ++
+ arch/wasm/Kconfig                        |  120 ++
  arch/wasm/Kconfig.debug                  |    1 +
  arch/wasm/Makefile                       |   64 ++
  arch/wasm/include/asm/Kbuild             |   11 +
@@ -195,11 +195,11 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/futex.h            |   70 ++
  arch/wasm/include/asm/hwcap.h            |   25 +
  arch/wasm/include/asm/io.h               |   23 +
- arch/wasm/include/asm/irq.h              |   62 ++
+ arch/wasm/include/asm/irq.h              |   62 +
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
- arch/wasm/include/asm/kw_emu.h           |  257 +++++
- arch/wasm/include/asm/kwcpu.h            |   23 +
+ arch/wasm/include/asm/kw_emu.h           |  281 +++++
+ arch/wasm/include/asm/kwcpu.h            |   34 +
  arch/wasm/include/asm/kwprof.h           |  106 ++
  arch/wasm/include/asm/linkage.h          |   15 +
  arch/wasm/include/asm/mmu.h              |   10 +
@@ -247,26 +247,26 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/Makefile                |   31 +
  arch/wasm/kernel/Makefile.syscalls       |    6 +
  arch/wasm/kernel/asm-offsets.c           |   20 +
- arch/wasm/kernel/cpu.c                   |  215 ++++
+ arch/wasm/kernel/cpu.c                   |  219 ++++
  arch/wasm/kernel/entry.S                 |  174 +++
  arch/wasm/kernel/head.S                  |   45 +
  arch/wasm/kernel/irq.c                   |  396 +++++++
  arch/wasm/kernel/irqflags.c              |   10 +
- arch/wasm/kernel/kwemu_stub.c            |   51 +
- arch/wasm/kernel/park.c                  | 1275 ++++++++++++++++++++++
- arch/wasm/kernel/process.c               |  529 +++++++++
+ arch/wasm/kernel/kwemu_stub.c            |   52 +
+ arch/wasm/kernel/park.c                  | 1312 ++++++++++++++++++++++
+ arch/wasm/kernel/process.c               |  545 +++++++++
  arch/wasm/kernel/prof.c                  |  314 ++++++
  arch/wasm/kernel/ptrace.c                |  264 +++++
  arch/wasm/kernel/random.c                |   19 +
  arch/wasm/kernel/reboot.c                |   46 +
- arch/wasm/kernel/setup.c                 |   70 ++
+ arch/wasm/kernel/setup.c                 |   72 ++
  arch/wasm/kernel/signal.c                |  324 ++++++
  arch/wasm/kernel/smp.c                   |  314 ++++++
  arch/wasm/kernel/sync.c                  |   75 ++
  arch/wasm/kernel/sys.c                   |   27 +
  arch/wasm/kernel/syscall_table.c         |   24 +
  arch/wasm/kernel/time.c                  |  127 +++
- arch/wasm/kernel/traps.c                 |  374 +++++++
+ arch/wasm/kernel/traps.c                 |  376 +++++++
  arch/wasm/kernel/vmlinux.lds.S           |  110 ++
  arch/wasm/kernel/wait.c                  |  272 +++++
  arch/wasm/kernel/wasi.c                  |  382 +++++++
@@ -274,15 +274,15 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/lib/delay.c                    |   20 +
  arch/wasm/lib/multi3.c                   |   25 +
  arch/wasm/mm/Makefile                    |    6 +
- arch/wasm/mm/fault.c                     |  367 +++++++
+ arch/wasm/mm/fault.c                     |  367 ++++++
  arch/wasm/mm/init.c                      |   47 +
  arch/wasm/mm/sigpage.c                   |   63 ++
- arch/wasm/mm/tlb.c                       |  397 +++++++
+ arch/wasm/mm/tlb.c                       |  541 +++++++++
  drivers/tty/hvc/Kconfig                  |   18 +
  drivers/tty/hvc/Makefile                 |    1 +
- drivers/tty/hvc/hvc_wasm.c               |  183 ++++
+ drivers/tty/hvc/hvc_wasm.c               |  183 +++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 11087 insertions(+)
+ 106 files changed, 11329 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -397,7 +397,7 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/Kconfig
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,120 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +menu "Wasm-specific options"
@@ -441,6 +441,7 @@ new file mode 100644
 +	select ARCH_HAS_PTE_SPECIAL
 +	select HAVE_PAGE_SIZE_4KB
 +	select VMALLOC_FLAT
++	select CMA
 +	select HAVE_ARCH_MMAP_RND_BITS
 +	select LOCK_MM_AND_FIND_VMA
 +	select GENERIC_SMP_IDLE_THREAD if SMP
@@ -1532,7 +1533,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kw_emu.h
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,281 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Contract between the wasm Linux kernel (arch side) and the guest CPU
@@ -1617,7 +1618,7 @@ new file mode 100644
 +extern "C" {
 +#endif
 +
-+#define KW_ABI_VERSION 8
++#define KW_ABI_VERSION 9
 +
 +/*
 + * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -1673,14 +1674,19 @@ new file mode 100644
 +};
 +
 +/*
-+ * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
-+ * the decoded-block cache and its op arena, JIT bookkeeping.
++ * Bytes the kernel reserves for a struct kw_cpu (8-byte aligned): TLBs, the
++ * decoded-block cache and its op arena, JIT bookkeeping. The kernel chooses
++ * the size, a multiple of 1 MiB from KW_CPU_SIZE (the default) to
++ * KW_CPU_SIZE_MAX: what is beyond the default goes to the caches of decoded
++ * and compiled code (the block table, the op arena and the JIT's slots);
++ * the TLBs keep their size.
 + */
 +#define KW_CPU_SIZE (9 * 1024 * 1024)
++#define KW_CPU_SIZE_MAX (24 * 1024 * 1024)
 +
 +/*
-+ * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
-+ * (TLBs, exclusive monitor, caches) belong to the emulator.
++ * Only the leading fields are public. The rest of the bytes (TLBs,
++ * exclusive monitor, caches) belong to the emulator.
 + */
 +struct kw_cpu {
 +	uint64_t phys_base;            /* linear address of physical address 0 */
@@ -1693,10 +1699,29 @@ new file mode 100644
 +	/* see "jit_busy / flush_all" above */
 +	uint32_t jit_busy;             /* written by kwemu only */
 +	uint32_t flush_all;            /* set by other CPUs, cleared by kwemu */
++	uint64_t cache_size;           /* the size the caches have now:
++					  KW_CPU_SIZE, then kw_cpu_init's */
++	/* see "Lending the reserve" below */
++	uint32_t cache_hold;           /* written by the caller only */
++	uint32_t cache_ask;            /* set by kwemu, cleared by the caller */
 +};
 +
-+/* Zero and initialise the whole KW_CPU_SIZE block. */
-+void kw_cpu_init(struct kw_cpu *cpu);
++/*
++ * Initialise the block of `size` bytes (see KW_CPU_SIZE). The caches of
++ * decoded and compiled code start with what KW_CPU_SIZE bytes hold and
++ * take all of it, once, when the guest keeps compiling code they have just
++ * dropped. Until then kwemu writes only the first KW_CPU_SIZE bytes and
++ * the last 64 KiB; it takes all at once if that holds no more compiled
++ * code (see cache_size).
++ *
++ * Lending the reserve: a caller may use the bytes kwemu does not write yet
++ * for something else. It sets cache_hold after kw_cpu_init, while
++ * cache_size is KW_CPU_SIZE; kwemu then sets cache_ask instead of taking
++ * the rest, at every compile that would. The caller frees the bytes (their
++ * content does not matter), clears cache_hold, from any CPU, and the next
++ * such compile takes them. If it cannot, the caches stay as they are.
++ */
++void kw_cpu_init(struct kw_cpu *cpu, uint64_t size);
 +
 +/*
 + * Run guest code from regs until an event. Returns enum kw_event_kind and
@@ -1794,7 +1819,7 @@ diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kwcpu.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,34 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU of the running CPU (arch/wasm/mm/tlb.c), and the
@@ -1807,14 +1832,25 @@ new file mode 100644
 +#include <linux/smp.h>
 +#include <asm/kw_emu.h>
 +
++/* Bytes of each CPU's struct kw_cpu: what kw.cache= says, or its default (tlb.c). */
++extern unsigned long kw_cpu_size;
++/* A struct kw_cpu from memblock, not initialised; NULL without memory. */
++struct kw_cpu *kw_cpu_alloc(void);
++/* This CPU's kwemu set cache_ask (tlb.c, "Lending the reserve"). Interrupts are off. */
++void kw_cache_ask(struct kw_cpu *cpu);
++/* CPU 0's (setup_arch()). */
++void kw_cpu_alloc_boot(void);
++
 +#ifdef CONFIG_SMP
-+/* CPU 0's is static (tlb.c); the others' come from memblock (setup.c). */
++/* The other CPUs' come from kw_smp_init_cpus() (smp.c). */
 +extern struct kw_cpu *kw_cpus[NR_CPUS];
 +#define wasm_kw_cpu (kw_cpus[raw_smp_processor_id()])
++#define kw_cpu_of(cpu) (kw_cpus[cpu])
 +/* A secondary CPU sets up its kwemu (tlb.c). */
 +void kw_cpu_start(void);
 +#else
-+extern struct kw_cpu *const wasm_kw_cpu;
++extern struct kw_cpu *wasm_kw_cpu;
++#define kw_cpu_of(cpu) wasm_kw_cpu
 +#endif
 +
 +#endif /* _ASM_WASM_KWCPU_H */
@@ -5264,7 +5300,7 @@ diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/cpu.c
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,219 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/bits.h>
@@ -5277,6 +5313,7 @@ new file mode 100644
 +#include <linux/string.h>
 +#include <asm/hwcap.h>
 +#include <asm/kw_emu.h>
++#include <asm/kwcpu.h>
 +
 +/*
 + * The arm64 features user space can detect: AT_HWCAP and the "Features"
@@ -5467,7 +5504,10 @@ new file mode 100644
 +	seq_puts(m, "CPU architecture: 8\n");
 +	seq_printf(m, "CPU variant\t: 0x%x\n", (KW_MIDR >> 20) & 0xf);
 +	seq_printf(m, "CPU part\t: 0x%03x\n", (KW_MIDR >> 4) & 0xfff);
-+	seq_printf(m, "CPU revision\t: %d\n\n", KW_MIDR & 0xf);
++	seq_printf(m, "CPU revision\t: %d\n", KW_MIDR & 0xf);
++	/* What kwemu's caches of this CPU have now, of what kw.cache= reserved. */
++	seq_printf(m, "kw cache\t: %llu of %lu MiB\n\n",
++		   READ_ONCE(kw_cpu_of(cpu_id)->cache_size) >> 20, kw_cpu_size >> 20);
 +
 +	return 0;
 +}
@@ -6129,7 +6169,7 @@ diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/kwemu_stub.c
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,52 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Placeholder kwemu (include/kw_emu.h) used when building without KWEMU=. */
 +
@@ -6137,9 +6177,10 @@ new file mode 100644
 +#include <linux/string.h>
 +#include <asm/kw_emu.h>
 +
-+void kw_cpu_init(struct kw_cpu *cpu)
++void kw_cpu_init(struct kw_cpu *cpu, uint64_t size)
 +{
-+	memset(cpu, 0, KW_CPU_SIZE);
++	memset(cpu, 0, size);
++	cpu->cache_size = size;
 +}
 +
 +uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs)
@@ -6185,7 +6226,7 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/park.c
-@@ -0,0 +1,1275 @@
+@@ -0,0 +1,1312 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Parking: bring every task to a point where all of its state is in guest
@@ -6706,13 +6747,49 @@ new file mode 100644
 +}
 +
 +/*
++ * A kthread_worker that runs, is about to, or has an item under way or
++ * queued (kwvsock's, for one). A worker being destroyed may be freed
++ * meanwhile, and a new one may not have its data yet; freed memory stays
++ * mapped here (flat vmalloc), so a stale read at worst makes the settling
++ * wait longer, never past its limit.
++ */
++static bool kw_park_worker_busy(struct task_struct *t)
++{
++	struct kthread_worker *worker;
++
++	if (!(t->flags & PF_KTHREAD) || (t->flags & PF_EXITING) ||
++	    kthread_func(t) != kthread_worker_fn)
++		return false;
++	worker = kthread_probe_data(t);
++	if (!worker)
++		return task_is_running(t);
++	/*
++	 * A queued item counts: every kthread_worker can run in this phase
++	 * (only user tasks are parked, and nothing here freezes or parks a
++	 * worker), so it will take it. The worker takes an item off the list
++	 * and records it under its lock, on its CPU: read the list, then
++	 * whether it is on its CPU, then the item. Without the lock this is
++	 * best effort; a worker missed here can fail the phase below, which
++	 * names it.
++	 */
++	if (!list_empty_careful(&worker->work_list))
++		return true;
++	smp_rmb();
++	if (task_is_running(t) || READ_ONCE(t->on_cpu))
++		return true;
++	smp_rmb();
++	return READ_ONCE(worker->current_work) != NULL;
++}
++
++/*
 + * With the user tasks parked and every kernel thread still running, let
-+ * work that is under way finish. A workqueue worker in the middle of an
-+ * item may wait for other kernel threads: a netns teardown's
-+ * cleanup_net() waits for grace periods, the expedited grace-period
-+ * worker and other work items. Once those have parked it never gets back
-+ * to its park point. An idle worker sleeps in TASK_IDLE; wait until every
-+ * worker is idle, at most HZ/2 and never past the cycle's deadline.
++ * work that is under way finish. A workqueue worker or a kthread_worker in
++ * the middle of an item may wait for other kernel threads: a netns
++ * teardown's cleanup_net() waits for grace periods, the expedited
++ * grace-period worker and other work items. Once those have parked it never
++ * gets back to its park point. An idle workqueue worker sleeps in TASK_IDLE,
++ * an idle kthread_worker sleeps with no item under way or queued; wait until
++ * every worker is idle, at most HZ/2 and never past the cycle's deadline.
 + */
 +static int kw_park_settle_work(unsigned long deadline)
 +{
@@ -6724,8 +6801,9 @@ new file mode 100644
 +
 +		rcu_read_lock();
 +		for_each_process_thread(g, t) {
-+			if ((t->flags & PF_WQ_WORKER) &&
-+			    !(READ_ONCE(t->__state) & TASK_NOLOAD)) {
++			if (((t->flags & PF_WQ_WORKER) &&
++			     !(READ_ONCE(t->__state) & TASK_NOLOAD)) ||
++			    kw_park_worker_busy(t)) {
 +				busy = true;
 +				break;
 +			}
@@ -7465,7 +7543,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/process.c
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,545 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Tasks and context switching.
@@ -7547,7 +7625,7 @@ new file mode 100644
 +	unsigned long dropped;		/* stacks this CPU's host was told to drop */
 +	unsigned long lost;		/* drops that found the list full */
 +	unsigned long hinted;		/* exits that found a better CPU named (exec, wakeup) */
-+	unsigned long followed;		/* ... and moved there (it was idle, this CPU busy) */
++	unsigned long followed;		/* ... and moved to an idle one (this CPU was busy) */
 +};
 +
 +static DEFINE_PER_CPU(struct kw_move_stats, kw_move_stats);
@@ -7730,10 +7808,26 @@ new file mode 100644
 +}
 +
 +/*
++ * @cpu if it is idle, else another idle CPU that @p may use, else -1. A
++ * wakeup names the waker's CPU, and a woken task may get here before the
++ * waker has gone to sleep there.
++ */
++static int kw_move_idle_cpu(struct task_struct *p, int cpu)
++{
++	int dest;
++
++	for_each_cpu_wrap(dest, &p->cpus_mask, cpu)
++		if (cpu_active(dest) && idle_cpu(dest))
++			return dest;
++	return -1;
++}
++
++/*
 + * TIF_KW_MOVE: an affinity change that excludes this CPU (arch_stay_move()),
 + * or a better CPU named while the task was held (arch_stay_move_to()). That
-+ * one is taken only if it is idle now and this CPU has other work: a move
-+ * costs a fresh stack, and the code the JIT compiled for the task here.
++ * one, or another if it is busy by now, is taken only if it is idle and this
++ * CPU has other work: a move costs a fresh stack, and the code the JIT
++ * compiled for the task here.
 + */
 +void kw_exit_to_user_move(void)
 +{
@@ -7743,11 +7837,11 @@ new file mode 100644
 +	p->thread.move_to = 0;
 +	if (dest >= 0) {
 +		this_cpu_inc(kw_move_stats.hinted);
-+		if (single_task_running() || !idle_cpu(dest)) {
++		dest = single_task_running() ? -1 : kw_move_idle_cpu(p, dest);
++		if (dest < 0) {
 +			/* Unless an affinity change also wants it elsewhere. */
 +			if (cpumask_test_cpu(smp_processor_id(), &p->cpus_mask))
 +				return;
-+			dest = -1;
 +		} else {
 +			this_cpu_inc(kw_move_stats.followed);
 +		}
@@ -8662,7 +8756,7 @@ diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/setup.c
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,72 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/init.h>
@@ -8671,6 +8765,7 @@ new file mode 100644
 +#include <linux/module.h>
 +#include <linux/mm.h>
 +#include <linux/sched/task.h>
++#include <asm/kwcpu.h>
 +#include <asm/processor.h>
 +#include <asm/random.h>
 +#include <asm/sections.h>
@@ -8731,6 +8826,7 @@ new file mode 100644
 +
 +	paging_init();
 +	setup_boot_rng();
++	kw_cpu_alloc_boot();
 +	kw_smp_init_cpus();
 +}
 diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
@@ -9212,8 +9308,8 @@ new file mode 100644
 +	int n = min_t(int, wasm_cpu_count(), nr_cpu_ids), cpu;
 +
 +	for (cpu = 1; cpu < n; cpu++) {
-+		/* kwemu's state (KW_CPU_SIZE, 9 MiB) for each further CPU. */
-+		kw_cpus[cpu] = memblock_alloc_raw(KW_CPU_SIZE, SMP_CACHE_BYTES);
++		/* kwemu's state (kw_cpu_size) for each further CPU. */
++		kw_cpus[cpu] = kw_cpu_alloc();
 +		if (!kw_cpus[cpu]) {
 +			pr_warn("smp: no memory for CPU%d's kwemu state\n", cpu);
 +			break;
@@ -9658,7 +9754,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/traps.c
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,376 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * User mode: the "return to user" path of every user task is a loop around
@@ -9965,6 +10061,8 @@ new file mode 100644
 +#endif
 +		ev = kw_run(cpu, &regs->user);
 +		local_irq_disable();
++		if (unlikely(cpu->cache_ask))
++			kw_cache_ask(cpu);
 +
 +		/*
 +		 * A stop only for an instruction sample: user code goes on, as if
@@ -11383,7 +11481,7 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/tlb.c
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,541 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU: one per kernel CPU. Its translation cache plays
@@ -11402,10 +11500,13 @@ new file mode 100644
 + * compiles (kw_flush_later()).
 + */
 +
++#include <linux/cma.h>
 +#include <linux/init.h>
++#include <linux/memblock.h>
 +#include <linux/mm.h>
 +#include <linux/sched.h>
 +#include <linux/smp.h>
++#include <linux/workqueue.h>
 +#include <asm/cacheflush.h>
 +#include <asm/hwcap.h>
 +#include <asm/irq.h>
@@ -11414,20 +11515,156 @@ new file mode 100644
 +#include <asm/tlbflush.h>
 +#include <asm/wasm.h>
 +
-+static u64 kw_cpu_storage[KW_CPU_SIZE / sizeof(u64)] __aligned(64);
++/* 0 until kw_cpu_alloc_boot() when the command line has no kw.cache=. */
++unsigned long kw_cpu_size;
++
++/*
++ * kw.cache=MiB: the size of each CPU's struct kw_cpu, from KW_CPU_SIZE to
++ * KW_CPU_SIZE_MAX (the default: kw_cache_default()). kwemu's caches of
++ * decoded and compiled code start with what KW_CPU_SIZE holds and take
++ * what is beyond it when the guest keeps compiling code they dropped
++ * (kw_cpu_init()); until then the guest has it (kw_cache_lend()).
++ */
++static int __init kw_cache_param(char *arg)
++{
++	unsigned long mib;
++
++	if (!arg || kstrtoul(arg, 10, &mib) || mib < KW_CPU_SIZE >> 20 ||
++	    mib > KW_CPU_SIZE_MAX >> 20) {
++		pr_warn("kw.cache: ignoring '%s': not a size in MiB from %d to %d\n",
++			arg ?: "", KW_CPU_SIZE >> 20, KW_CPU_SIZE_MAX >> 20);
++		return 0;
++	}
++	kw_cpu_size = mib << 20;
++	return 0;
++}
++early_param("kw.cache", kw_cache_param);
++
++/*
++ * Without kw.cache=: KW_CPU_SIZE_MAX, since a CPU that never grows costs
++ * the guest one pageblock (kw_cache_lend()). Only movable pages can use
++ * what is lent, so where all CPUs' reserves together are more than an
++ * eighth of the free memory the default is KW_CPU_SIZE, and nothing grows.
++ */
++static unsigned long __init kw_cache_default(void)
++{
++	phys_addr_t free = memblock_phys_mem_size() - memblock_reserved_size();
++	int cpus = 1;
 +
 +#ifdef CONFIG_SMP
-+struct kw_cpu *kw_cpus[NR_CPUS] = { (struct kw_cpu *)kw_cpu_storage };
++	cpus = min_t(int, wasm_cpu_count(), nr_cpu_ids);
++#endif
++	if ((phys_addr_t)(KW_CPU_SIZE_MAX - KW_CPU_SIZE) * cpus > free / 8)
++		return KW_CPU_SIZE;
++	return KW_CPU_SIZE_MAX;
++}
++
++struct kw_cpu *__init kw_cpu_alloc(void)
++{
++	/* Whole pageblocks of it can be a CMA area (kw_cache_lend()). */
++	return memblock_alloc_raw(kw_cpu_size, CMA_MIN_ALIGNMENT_BYTES);
++}
++
++#ifdef CONFIG_SMP
++struct kw_cpu *kw_cpus[NR_CPUS];
 +
 +/* The mm whose page table this CPU's kwemu walks. */
 +static DEFINE_PER_CPU(struct mm_struct *, kw_loaded_mm_pcpu);
 +#define kw_loaded_mm (*this_cpu_ptr(&kw_loaded_mm_pcpu))
 +#else
-+struct kw_cpu *const wasm_kw_cpu = (struct kw_cpu *)kw_cpu_storage;
++struct kw_cpu *wasm_kw_cpu;
 +
 +/* The mm whose page table the emulator currently walks. */
 +static struct mm_struct *kw_loaded_mm;
 +#endif
++
++void __init kw_cpu_alloc_boot(void)
++{
++	struct kw_cpu *cpu;
++
++	if (!kw_cpu_size)
++		kw_cpu_size = kw_cache_default();
++	cpu = kw_cpu_alloc();
++	if (!cpu)
++		panic("no memory for kwemu's state (%lu MiB)", kw_cpu_size >> 20);
++#ifdef CONFIG_SMP
++	kw_cpus[0] = cpu;
++#else
++	wasm_kw_cpu = cpu;
++#endif
++}
++
++/*
++ * Lending the reserve (asm/kw_emu.h). Until a CPU's caches grow, kwemu
++ * writes only the first KW_CPU_SIZE bytes of its struct kw_cpu and the
++ * last KW_CACHE_KEPT. The whole pageblocks between are a CMA area per CPU,
++ * so the page allocator uses them for movable pages (page cache, anonymous
++ * memory) and MemTotal counts them. When a CPU's kwemu asks for its
++ * reserve, a work item takes the area, which migrates what is in it, and
++ * clears cache_hold. If a page cannot move, or the area is more than an
++ * eighth of the memory that is available (as in kw_cache_default(): the
++ * caches only save time), they stay as they are and a later request tries
++ * again.
++ */
++#define KW_CACHE_KEPT	(64 << 10)
++#define KW_CACHE_RETRY	HZ
++
++static struct cma *kw_cache_cma[NR_CPUS] __ro_after_init;
++static u64 kw_cache_next_try[NR_CPUS];
++static struct cpumask kw_cache_asked;
++
++static void kw_cache_take(struct work_struct *work)
++{
++	int cpu;
++
++	for_each_cpu(cpu, &kw_cache_asked) {
++		struct cma *cma = kw_cache_cma[cpu];
++		unsigned long pages = cma_get_size(cma) >> PAGE_SHIFT;
++
++		cpumask_clear_cpu(cpu, &kw_cache_asked);
++		if (!READ_ONCE(kw_cpu_of(cpu)->cache_hold))
++			continue;
++		if (si_mem_available() < (long)(8 * pages))
++			continue;
++		if (cma_alloc(cma, pages, 0, true))
++			WRITE_ONCE(kw_cpu_of(cpu)->cache_hold, 0);
++	}
++}
++static DECLARE_WORK(kw_cache_work, kw_cache_take);
++
++void kw_cache_ask(struct kw_cpu *cpu)
++{
++	int self = smp_processor_id();
++
++	cpu->cache_ask = 0;
++	if (time_before64(get_jiffies_64(), kw_cache_next_try[self]))
++		return;
++	kw_cache_next_try[self] = get_jiffies_64() + KW_CACHE_RETRY;
++	cpumask_set_cpu(self, &kw_cache_asked);
++	schedule_work(&kw_cache_work);
++}
++
++/* Before cma_init_reserved_areas() (a core_initcall) hands the areas out. */
++static void __init kw_cache_lend(void)
++{
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		phys_addr_t at = __pa(kw_cpu_of(cpu));
++		phys_addr_t base = ALIGN(at + KW_CPU_SIZE, CMA_MIN_ALIGNMENT_BYTES);
++		phys_addr_t end = ALIGN_DOWN(at + kw_cpu_size - KW_CACHE_KEPT,
++					     CMA_MIN_ALIGNMENT_BYTES);
++		char name[CMA_MAX_NAME];
++
++		if (end <= base)
++			continue;
++		snprintf(name, sizeof(name), "kwcache%d", cpu);
++		/* On an error (too many areas) the CPU keeps its reserve. */
++		if (cma_init_reserved_mem(base, end - base, pageblock_order, name,
++					  &kw_cache_cma[cpu]))
++			pr_warn("kw.cache: no CMA area for CPU%d, which keeps its reserve\n", cpu);
++	}
++}
 +
 +static int __init kw_cpu_setup(void)
 +{
@@ -11436,7 +11673,11 @@ new file mode 100644
 +	if (kw_abi_version() != KW_ABI_VERSION)
 +		panic("kwemu ABI version %u, kernel expects %u",
 +		      kw_abi_version(), KW_ABI_VERSION);
-+	kw_cpu_init(cpu);
++	kw_cpu_init(cpu, kw_cpu_size);
++	/* Every CPU's caches start alike: with all of it, or able to grow. */
++	if (cpu->cache_size < kw_cpu_size)
++		kw_cache_lend();
++	cpu->cache_hold = !!kw_cache_cma[0];
 +	kw_isa_init(cpu);
 +	cpu->phys_base = 0;
 +	cpu->irq_pending = &wasm_host_irqs;
@@ -11452,7 +11693,8 @@ new file mode 100644
 +{
 +	struct kw_cpu *cpu = wasm_kw_cpu;
 +
-+	kw_cpu_init(cpu);
++	kw_cpu_init(cpu, kw_cpu_size);
++	cpu->cache_hold = !!kw_cache_cma[smp_processor_id()];
 +	kw_set_isa(cpu, kw_isa_enabled());
 +	cpu->phys_base = 0;
 +	cpu->irq_pending = kw_irq_word_of(smp_processor_id());

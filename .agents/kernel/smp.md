@@ -18,7 +18,8 @@ The host side: js.md, CPU threads.
   `current_thread_info()->cpu`.
 - The host offers `wasm_cpu_count()` CPUs. `kw_smp_init_cpus()`
   (setup_arch) makes them possible and present, capped by `nr_cpus=`, and
-  takes kwemu's 9 MiB state for each from memblock (CPU 0's is static).
+  takes kwemu's state for each from memblock (`kw_cpu_alloc()`, as
+  `setup_arch()` did for CPU 0).
 - `__cpu_up()` calls `wasm_cpu_start(cpu, idle)`: the host starts a thread
   with a new instance, or lets the one it started with the first CPU run
   (js.md, CPU threads), which enters the export `kw_secondary_entry(idle)`
@@ -209,7 +210,8 @@ to the arch instead (`arch_stay_move_to()`, which sets TIF_KW_MOVE and
 
 The task finishes its system call where it slept, and
 `kw_exit_to_user_move()` takes the hint on its way to user mode only if
-that CPU is idle then and its own CPU has other work
+its own CPU has other work then and that CPU is idle, or else another one
+it may use (the waker of a WF_SYNC wakeup may not have gone to sleep yet)
 (`sched_stay_release(dest)` queues the move as for an affinity change);
 otherwise it goes on without a reschedule. A sleeper woken behind a busy
 task thus leaves once and then wakes on its new CPU. Sleepers are not
@@ -416,8 +418,8 @@ So:
 - **kwnet**: NAPI runs on CPU 0 (its interrupt). Another CPU's frames wait
   in a queue that a work item on CPU 0 sends, and `ndo_open` raises IRQ 2
   on CPU 0 instead of looking itself.
-- **kwvsock**: its work items run on CPU 0; another CPU's packets wait in
-  `tx_queue`.
+- **kwvsock**: its two worker threads run on CPU 0; another CPU's packets
+  wait in `tx_queue`.
 - **kwblk**: blk-mq calls `->queue_rq()` on the submitting CPU in atomic
   context. A request started on another CPU waits in `kwblk_pending` and
   raises IRQ 3 on CPU 0, whose handler submits the waiting ones in order
