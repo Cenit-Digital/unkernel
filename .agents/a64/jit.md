@@ -7,7 +7,8 @@ all of it holds for A64), whose hooks `jit/emit.zig` implements (`C =
 jc.Jit(@This())`). `tier.run` enters the compiled code. Built with
 `-Dkwemu-jit` (wasm64 only), which kernel/build.sh passes by default
 (`KWEMU_JIT=0` leaves it out). The emitted code depends only on the
-decoded ops, pc, cpu-relative offsets and the FP level (FP entry checks,
+decoded ops, pc, cpu-relative offsets, the address of the CPU's
+`kw_cpu` (kwemu.md, Per-CPU code) and the FP level (FP entry checks,
 which its code checks on entry), uses MVP instructions plus
 memory64 and, where the host compiles it (`kw_host_jit_caps` bit 5,
 `jc.cap_simd`), fixed-width SIMD, and where its relaxed multiply-adds are
@@ -85,8 +86,8 @@ pc, result code, data address, TLB entry), 8..11 region state, 12 NZCV,
 X0..X30 and SP (slot
 s: 37 + s), 69 TPIDR_EL0, 70 `l_vtmp`, 71..78 `l_u` (vec.zig scratch).
 Without SIMD the V halves follow as i64 (79..142, slot 36 + j: 79 + j);
-with SIMD a v128 group (79..110 V0..V31, 111..118 `l_q`) and an i32 group
-(119..134 `l_w`), then a second i64 group (135..143 `l_iv`: a self-loop's
+with SIMD a v128 group (79..110 V0..V31, 111..118 `l_q`, 119..121 `l_fpk`) and an i32 group
+(122..137 `l_w`), then a second i64 group (138..146 `l_iv`: a self-loop's
 page windows, Memory). A module declares locals only up to the highest index
 its code uses (each group's count is a padded LEB patched after the body;
 a group needed after another makes that one full), which is why the rare
@@ -261,8 +262,8 @@ address (further elements by offset immediates; with SIMD Q forms are
 back to i64 on a memory32 kernel, where `tlbCheck` leaves an i32. Shared
 memory changes nothing: the tier's fast path uses plain accesses too.
 
-On a memory32 kernel `tlbCheck` and `tlbCheckSplit` sum the TLB entry's
-address and the host address as i32, from the low halves of their
+On a memory32 kernel `tlbCheck` and `tlbCheckSplit` compute the TLB
+entry's offset and the host address as i32, from the low halves of their
 operands: the same addresses as the wrapped i64 sums, but V8 zero-extends
 a wrapped i64 sum in an instruction of its own (`mov r32, r32` on x86-64)
 before it uses it as an address. The i32 sums save two such instructions
@@ -278,6 +279,16 @@ sum their addresses the same way. In a window that pays only where
 V8 reads the branch hints (2026-12-22, 4 boots, i32 against i64: Node 25
 `axpy` -11%, `matvec` -5%; Node 24, which ignores them, `matvec` +8 to
 +9%, `cb-axpy` -3 to -4%).
+
+The loads from a TLB entry take the TLB's address, `cpu + tlb_off`, as
+their offset immediate (`tlbAt`), so a check adds no `cpu`: one
+instruction less per check (2026-12-23, V8 13.6 on x86-64, performance
+cores, 5 rounds: kbench `interp` -6%, `int` and `cb-int` -5%, `axpy`
+-4%, `chol` -3%, `matvec` -2%, the two compiles -1%, no row slower).
+From 2 GiB on the check adds the `cpu` instead: V8 moves such an offset
+into a register of its own, which measured slower than the add (a 3 GiB
+guest, where CPU 0's `kw_cpu` lies above 2 GiB: `cb-nbody` +6%, `chol`
++3%).
 
 - Handed back before anything is written: every data-TLB miss (unmapped,
   no permission, not in the TLB yet, a straddle, one that wraps past
@@ -356,17 +367,18 @@ end of a readable page) compile it again without windows (a fault does
 not count, nor a fill that evicts the entry of a hoisted or per-access
 check: two pages in one TLB set alternate without windows too); 16
 hand-backs at accesses that windows would take, in a loop left without
-them as too short (`State.iv_sites`), compile it again with them
+them as too short (`PoolEntry.iv_sites`), compile it again with them
 (`jc.ivHandBack`, `State.iv_trips`: 1024 pcs per CPU). A failed FP
 check (FP entry checks, below) counts toward neither, though an entry
 check hands op 0 back, which may be a window site; the entry check comes
 before the preheader and the loop, so a `code_retry` enters through it
 again (FPCR and FPSR cannot have changed: nothing ran). Neither count
-undoes the other's step (an FP free keeps `iv_trips`' flags, a window
-free keeps `jc.fpCap`), so a loop's module is compiled at most five times
+undoes the other's step (compiling again at another FP level keeps
+`iv_trips`' flags, a window free keeps `jc.fpCap`), so a loop's module is compiled at most five times
 for them (FP levels 2, 1, 0; windows forced on, then off), each step
-after 16 hand-backs that count, unless another pc takes its entry in
-either 1024-entry table. A call that stays
+after the hand-backs that count for it (16 for windows), unless another pc takes its entry in
+either 1024-entry table, and after that only when its FP level is raised
+(FP entry checks, below), ever more rarely if it fails again. A call that stays
 in the loop (a per-access check with a fill call on its cold side) made
 V8 spill the loop's values on the hot path and lost most of the gain
 (2026-12-14). Fills done by `run` instead of the epilogue left axpy and
@@ -475,32 +487,61 @@ sign flipped; the fixed-point forms scale by 2^fbits, which is exact. The slow p
 and loads only what it writes.
 
 **FP entry checks.** A module takes an FP level from the state when it is
-compiled (`fpBegin`): 1 while FPCR has RMode nearest and FZ clear and
+compiled (`fpBegin`, `fpStateLevel`): 1 while FPCR has RMode nearest and FZ clear and
 FPSR holds IXC, 2 if FPSR also holds IOC, DZC, OFC and UFC, else 0; 0
 also without SIMD, in v2 modules and with a member that runs MSR FPCR or
 MSR FPSR. So a module with a level has no MSR of them, and inside one
 call of it nothing changes FPCR or clears an FPSR flag: interpreter calls
 only OR flags in, and the kernel runs only after the module returns. A member with FADD,
 FSUB, FMUL, FNMUL, FDIV, FSQRT, fused FMADD/FMSUB/FNMADD/FNMSUB (where
-`jc.fma_ok`), FADD, FSUB, FMUL, FMULX, FDIV .2d or fused FMLA/FMLS (vector and
-by element, Q = 1) checks the level's FPCR and FPSR bits once where it
-starts (`fpEntry`: one load and branch; a failure hands op 0 back), and those
-ops then test only their result: at level 1 a result in range or an
-exact zero (fused FMADD also an exact cancellation, as in `fmaFused`;
-FMLA: in every lane, a zero from a zero addend and a zero factor), at
+`jc.fma_ok`), FADD, FSUB, FMUL, FMULX, FDIV .4s or .2d or fused FMLA/FMLS
+(FMUL, FMULX, FMLA and FMLS vector and by element, Q = 1) checks the
+level's FPCR and FPSR bits once where it starts (`fpEntry`: one load and
+branch; a failure hands op 0 back), and those
+ops then test only their result: at level 1 that no flag but IXC can have
+been raised (a sum or root: it is finite; the others: in range, or exact
+because a factor or the dividend is zero, scalar fused FMADD also an exact
+cancellation as in `fmaFused`), at
 level 2 that it is no NaN (Arm's payload); scalar FADD to FSQRT keep
 `fpDomain`'s V-register form and fused FMADD `fmaFused`'s, without their
-FPCR/FPSR test and cold paths. Anything else hands the op back. A run of grouped .4s ops
-(`emitFpRun`) in such a member skips its FPCR and FPSR.IXC test. Each
-failure counts against
-the module (`fpFail`, `jc.fpHandBack`); at 16 the module is freed and its
-blocks are compiled again, when hot, one level lower (`jc.fpCap`, 1024
-pcs per CPU, direct-mapped: an evicted cap lets a block start at level 2
-again), down to level 0, where every op keeps its own guard and inline
-cold path. The count never decays: a module whose checks fail rarely is
-also lowered after 16 failures in its life, which costs it the faster
-path but needs no clock or pass count. FPSR is exact at every point:
-nothing is deferred.
+FPCR/FPSR test and cold paths. Anything else hands the op back. The
+vector forms test all of it in one mask without a branch on zero lanes
+(`noFlagMask`): Geekbench's Object Remover squares pixel differences that
+are zero at random, and with such a branch its loop ran 1.3 times slower at
+level 1 than at level 0. Its constants are locals (`cm.l_fpk`, `fpConsts`), since
+a `v128.const` takes 18 bytes and larger code leaves loops of several
+blocks split over modules. A run of grouped .4s ops
+(`emitFpRun`) in such a member skips its FPCR and FPSR.IXC test. FPSR is
+exact at every point: nothing is deferred.
+
+A module's level follows what the guest does:
+
+- **Down.** Each failure counts against the module (`fpFail`,
+  `jc.fpHandBack`). At 256 within 2^24 instructions that the CPU retired
+  (`fp_miss_limit`, `fp_window_shift`) the module is compiled again one
+  level lower at the start of the next `run`, down to level 0, where every
+  op keeps its own guard and inline cold path. Rarer failures and short
+  bursts (a new thread, whose FPSR is clear) lower nothing: compiling
+  again costs more, as the engine runs a new module in its slow tier at
+  first. The module keeps its members (`fpRelevel`): freed blocks would
+  gather into other regions once each is hot again.
+- **Caps.** Lowering caps the level of the module's blocks (`jc.fpCap`,
+  `State.fp_cap`: 1024 pcs per CPU, direct-mapped) for 2^28 instructions.
+  A block that fails again soon after its cap ran out is capped four times
+  as long, up to 2^40 (`fpLower`), so values that always fail cost a
+  number of compiles that grows with the logarithm of the running time.
+  A module keeps the end of its blocks' caps (`PoolEntry.fp_hold`), so an
+  evicted cap does not let it be raised early.
+- **Up.** When the budget or an interrupt stops `run`, the module that ran
+  last is a sample of the hot code (the kernel's slices are 200,000
+  instructions). One found 8 times (`fp_sample_limit`) below the level
+  that the FP state and its caps allow, because it was compiled before
+  the guest's first inexact result or its cap ran out, is compiled again
+  with the same members at the start of the next `run` (`fpSample`,
+  `fpRelevel`). Compiled code has no part in it. Modules without an op that
+  relies on the check, or with an MSR of FPCR or FPSR, are left alone, and
+  so is one whose raise did not work (the host refused the module); it is
+  still lowered when its checks fail.
 
 **CRC32** (`crc.zig`; while the compiling CPU has CRC32 enabled, else a
 call that raises ILLEGAL): slicing-by-8 over `jc.CrcTab` (cpu-relative,
