@@ -45,8 +45,11 @@
 // with the same initramfs, command line and data disk template
 // (js/core/kpatch.ts); without the section there is no SMP bundle.
 //
+// The graphics layer's artifacts (graphics/artifacts.ts says which files, where a
+// build leaves them, and which variable gives the page others):
+//
 // The guest GL renderer (createKernel({ gl }), the page's GL option):
-// virgl.mjs and virgl.wasm (gl/wasm/build.sh), optional. KW_GL=<dir> gives
+// virgl.mjs and virgl.wasm (graphics/virgl/wasm/build.sh), optional. KW_GL=<dir> gives
 // them (KW_GL=0: none); else a local build's vendor/build/gl-wasm/ with a
 // local kernel, or the release's (page.json's gl) on the mirror.
 // Without them the page offers no GL. The dev server serves them at
@@ -55,12 +58,25 @@
 // virgl.mjs finds virgl.wasm next to itself.
 //
 // The guest Vulkan renderer's SPIR-V to WGSL translator (createKernel({ vk }),
-// the page's Vulkan option): kwvk-naga.wasm (vk/naga/build.sh), optional,
+// the page's Vulkan option): kwvk-naga.wasm (graphics/kwvk/naga/build.sh), optional,
 // picked the same way: KW_VK=<dir> (KW_VK=0: none), else a local build's
 // vendor/build/vk/ with a local kernel, else the release's (page.json's vk)
 // on the mirror. Without it the page offers no Vulkan. The dev server serves it at
 // /_vk/kwvk-naga.wasm; a build emits it as /assets/kwvk-naga-<16 hex digits
 // of its sha256>.wasm.
+//
+// The Windows programs of the launcher's Wine apps (web/src/apps/wine.ts; Wine
+// itself comes from the upstream releases, in the page): wine-programs.bin,
+// which the page's build and the dev server make from source whatever the
+// kernel is (guest/wine/programs.sh: nothing to do when it is up to date,
+// else about 15 s, and an 87 MB toolchain the first time), in
+// vendor/build/wine/, on Vercel in .vercel/cache/, which it keeps from one
+// build to the next. KW_WINE_PROGRAMS=<file> is a ready one,
+// KW_WINE_PROGRAMS=0 none. Without it (offline, not an x86-64 Linux) the log
+// says why, and the apps that run them are dimmed. The dev server serves it
+// at /_wine/wine-programs.bin; a build emits it as
+// /assets/wine-programs-<16 hex digits of its sha256>.bin, for a release's
+// kernel too: it is the one file of these that no release has.
 //
 // The images' URLs: the dev server answers /distros/<name>.erofs itself
 // (vite.config.ts, server/range.ts; revalidated, since a local image is
@@ -77,6 +93,7 @@
 //                             gives their image ids)
 //   KW_GL=<dir> | 0           the GL renderer (virgl.mjs, virgl.wasm) | none
 //   KW_VK=<dir> | 0           the Vulkan translator (kwvk-naga.wasm) | none
+//   KW_WINE_PROGRAMS=<file> | 0  the Wine apps' programs (wine-programs.bin), not built | none
 //   KW_KERNEL_RELEASE=<tag>   this release instead of the newest (e.g. v0.2.0)
 //   KW_MIRROR=<url>           the release mirror (the base before /<tag>/<file>)
 //   KW_LOCAL=1 | 0            use a local build when there is one (default,
@@ -88,11 +105,13 @@
 //                             https://api.github.com, https://github.com):
 //                             a stand-in server for testing
 // A local build whose ABI is not this checkout's only gets a warning.
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { GX_ARTIFACTS, gxFileProblem, type GxArtifact, type GxKey } from "../../graphics/artifacts.ts";
 import { smpKernelFromBundle, withoutSmpPatch } from "../../js/core/kpatch.ts";
 
 const REPO = "pithings/unkernel";
@@ -105,12 +124,9 @@ const PAGE_DIR = `${DIR}page/`;
 /** A local build's base bundle and images. */
 const LOCAL_BASE = `${ROOT}vendor/build/bundle/unkernel.wasm`;
 const LOCAL_DISTROS = `${ROOT}vendor/build/distro/`;
-const LOCAL_GL = `${ROOT}vendor/build/gl-wasm/`;
-/** The guest GL renderer's files (gl/wasm/build.sh; release assets of the same names). */
-export const GL_FILES = ["virgl.mjs", "virgl.wasm"] as const;
-const LOCAL_VK = `${ROOT}vendor/build/vk/`;
-/** The guest Vulkan renderer's translator (vk/naga/build.sh; a release asset of the same name). */
-export const VK_FILE = "kwvk-naga.wasm";
+/** The Wine apps' programs (guest/wine/programs.sh). */
+export const WINE_PROGRAMS_FILE = "wine-programs.bin";
+const WINE_PROGRAMS = `${ROOT}${process.env.VERCEL ? ".vercel/cache/unkernel" : "vendor/build/wine"}/${WINE_PROGRAMS_FILE}`;
 const BASE_ASSET = "unkernel.wasm";
 const INDEX_ASSET = "distros.json";
 /** An image file: NAME.erofs or NAME.ext4 (distros.json's `file`). */
@@ -153,14 +169,12 @@ export interface PageSource {
 	base: string;
 	/** The images, debian first. */
 	distros: PageImage[];
-	/** The guest GL renderer (see the top), or null: the page offers no GL. */
-	gl: PageGl | null;
-	/** Where the GL renderer comes from, or why there is none (logged). */
-	glWhy: string;
-	/** The guest Vulkan renderer's translator (see the top), or null: the page offers no Vulkan. */
-	vk: PageVk | null;
-	/** Where the translator comes from, or why there is none (logged). */
-	vkWhy: string;
+	/** The graphics layer's artifacts (see the top). */
+	gx: Record<GxKey, PageArtifact>;
+	/** The Wine apps' programs (see the top), or null: the page dims the apps that run them. */
+	winePrograms: PagePrograms | null;
+	/** Where the programs come from, or why there are none (logged). */
+	wineProgramsWhy: string;
 	/**
 	 * The release mirror's URLs (see the top), or null: the page's own files.
 	 * With it, base is "" and the images' url is the mirror's (file "").
@@ -172,22 +186,30 @@ export interface PageSource {
 export interface PageRemote {
 	kernel: string;
 	kernelSmp: string | null;
-	/** virgl.mjs (it loads virgl.wasm next to itself), or null. */
-	gl: string | null;
-	vk: string | null;
+	/** Each graphics artifact's URL (its first file, which loads the others next to itself), or null. */
+	gx: Record<GxKey, string | null>;
 }
 
-/** The guest Vulkan renderer's translator: kwvk-naga.wasm. */
-export interface PageVk {
-	wasm: string;
+/** The Wine apps' programs. */
+export interface PagePrograms {
+	file: string;
+	size: number;
 	sha256: string;
 }
 
-/** The guest GL renderer's files: virgl.mjs and virgl.wasm, in one directory. */
-export interface PageGl {
-	mjs: string;
-	wasm: string;
-	/** sha256 of both (the build's directory name). */
+/** One graphics artifact, as the page gets it. */
+export interface PageArtifact {
+	/** Its files here, or null: the page has none of its own (`remote` may name the release's), and without either it does not offer what needs it. */
+	local: PageArtifactFiles | null;
+	/** Where it comes from, or why there is none (logged). */
+	why: string;
+}
+
+/** A graphics artifact's files on disk, in one directory. */
+export interface PageArtifactFiles {
+	/** Their paths, in the order of the artifact's `files`. */
+	paths: string[];
+	/** sha256 of all of them, one after the other (a build's name for it). */
 	sha256: string;
 }
 
@@ -202,6 +224,8 @@ const mib = (n: number) => `${(n / 1048576).toFixed(1)} MiB`;
 const rel = (f: string) => { const r = path.relative(ROOT, f); return r.startsWith("..") ? f : r || "."; };
 const isFile = async (f: string) => { try { return (await stat(f)).isFile(); } catch { return false; } };
 export const banner = (bytes: Uint8Array) => /Linux version (\S+)/.exec(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("latin1"))?.[1] ?? "";
+/** A value for each graphics artifact, by its key. */
+const eachGx = <T>(f: (a: GxArtifact) => T) => Object.fromEntries(GX_ARTIFACTS.map((a) => [a.key, f(a)])) as Record<GxKey, T>;
 /** Debian first (the default), then by name. */
 const byName = (a: { name: string }, b: { name: string }) => (a.name === "debian" ? -1 : b.name === "debian" ? 1 : a.name.localeCompare(b.name));
 
@@ -317,7 +341,7 @@ async function localSource(base: string, images: PageImage[], why: string): Prom
 	const want = await wantAbi();
 	const { abi } = await bundleInfo(bytes);
 	if (abi !== want) log(`warning: ${rel(base)} has kwemu ABI ${abi ?? "unknown"}, this checkout's include/kw_emu.h has ${want} (a stale local build?)`);
-	return { why, kernel: { tag: "local", date: (await stat(base)).mtime.toISOString(), sha256: sha256(bytes) }, linux: banner(bytes), base, distros: images, gl: null, glWhy: "", vk: null, vkWhy: "", remote: null };
+	return { why, kernel: { tag: "local", date: (await stat(base)).mtime.toISOString(), sha256: sha256(bytes) }, linux: banner(bytes), base, distros: images, gx: eachGx(() => ({ local: null, why: "" })), winePrograms: null, wineProgramsWhy: "", remote: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -393,13 +417,6 @@ function checkIndex(j: DistrosIndex, tag: string, want: number): IndexEntry[] {
 	return j.distros;
 }
 
-/** virgl.wasm is wasm; virgl.mjs is the ES module build that finds virgl.wasm next to itself. */
-function checkGlFile(name: string, bytes: Uint8Array, what: string): void {
-	if (name.endsWith(".wasm")) return checkWasm(bytes, what);
-	if (!Buffer.from(bytes).toString("utf8").includes(`new URL("virgl.wasm",import.meta.url)`))
-		throw new Error(`${what}: not the ES module build of the GL renderer (it does not locate virgl.wasm next to itself)`);
-}
-
 // ---------------------------------------------------------------------------
 // The release mirror (see the top).
 
@@ -410,8 +427,10 @@ const DEFAULT_MIRROR = `https://mirror.unkernel.dev/github/${REPO}/releases/down
 interface PageFile { file: string; size: number; sha256: string; gz?: { file: string; size: number; sha256: string } }
 interface PageJson {
 	tag: string | null; abi: number | null; base: string | null; linux: string;
-	kernel: PageFile; kernelSmp: PageFile | null; gl: PageFile[] | null; vk: PageFile | null; distros: IndexEntry[];
+	kernel: PageFile; kernelSmp: PageFile | null; distros: IndexEntry[];
 }
+/** page.json's entry of a graphics artifact, under its key: a list for one of several files. */
+type PageArtifacts = Partial<Record<GxKey, PageFile | PageFile[] | null>>;
 
 /** The release mirror's base (see the top). */
 const MIRROR = (process.env.KW_MIRROR || DEFAULT_MIRROR).replace(/\/+$/, "");
@@ -427,82 +446,100 @@ async function releaseSource(why: string): Promise<PageSource> {
 			`No local build was used (${why}): build locally (kernel/build.sh all) or give KW_KERNEL and KW_DISTROS`);
 	}
 	const bytes = await download(r, PAGE_ASSET, why);
-	let j: PageJson;
-	try { j = JSON.parse(Buffer.from(bytes).toString("utf8")) as PageJson; }
+	let j: PageJson & PageArtifacts;
+	try { j = JSON.parse(Buffer.from(bytes).toString("utf8")) as PageJson & PageArtifacts; }
 	catch { throw new Error(`release ${r.tag}: ${PAGE_ASSET} is not JSON`); }
 	const abi = await wantAbi();
 	const entries = checkIndex({ abi: j.abi, base: j.base, distros: j.distros }, r.tag, abi);
 	const okFile = (f: PageFile | null | undefined) => !!f && /^[a-z0-9.-]+$/.test(f.file) && Number.isSafeInteger(f.size) && /^[0-9a-f]{64}$/.test(f.sha256);
-	if (!okFile(j.kernel) || (j.kernelSmp && !okFile(j.kernelSmp)) || (j.vk && !okFile(j.vk)) || (j.gl && (j.gl.length !== GL_FILES.length || !j.gl.every(okFile))))
+	const okArtifact = (a: GxArtifact, e: PageFile | PageFile[] | null | undefined) =>
+		!e || (a.files.length === 1 ? !Array.isArray(e) && okFile(e) : Array.isArray(e) && e.length === a.files.length && e.every(okFile));
+	if (!okFile(j.kernel) || (j.kernelSmp && !okFile(j.kernelSmp)) || !GX_ARTIFACTS.every((a) => okArtifact(a, j[a.key])))
 		throw new Error(`release ${r.tag}: ${PAGE_ASSET}: a bad file entry`);
 	const url = (name: string) => `${MIRROR}/${encodeURIComponent(r.tag)}/${name}`;
 	// The gzipped copy where there is one (the SDK gunzips it).
 	const pick = (f: PageFile) => url(f.gz?.file ?? f.file);
-	const gl = j.gl?.find((f) => f.file === GL_FILES[0]) ?? null;
+	// A module as it is: the page imports it, and it loads the other files next to itself.
+	const gx = eachGx((a) => {
+		const e = j[a.key];
+		if (!e) return null;
+		if (!Array.isArray(e)) return pick(e);
+		const main = e.find((f) => f.file === a.files[0]);
+		return main ? url(main.file) : null;
+	});
 	const distros = entries.map((d) => ({
 		name: d.name, url: url(d.file), size: d.size, file: "", sha256: d.sha256, ...(d.image ? { imageId: d.image } : {}),
 	})).sort(byName);
 	return {
 		why: `release ${r.tag} on the mirror ${MIRROR} (${why})`,
 		kernel: { tag: r.tag, date: r.date, sha256: r.assets?.get(BASE_ASSET)?.sha256 ?? "" },
-		linux: j.linux, base: "", distros, gl: null, vk: null,
-		glWhy: gl ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${GL_FILES.join(" and ")}`,
-		vkWhy: j.vk ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${VK_FILE}`,
-		remote: { kernel: pick(j.kernel), kernelSmp: j.kernelSmp ? pick(j.kernelSmp) : null, gl: gl ? url(gl.file) : null, vk: j.vk ? pick(j.vk) : null },
+		linux: j.linux, base: "", distros,
+		gx: eachGx((a) => ({ local: null, why: gx[a.key] ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${a.files.join(" and ")}` })),
+		winePrograms: null, wineProgramsWhy: "",
+		remote: { kernel: pick(j.kernel), kernelSmp: j.kernelSmp ? pick(j.kernelSmp) : null, gx },
 	};
 }
 
 // ---------------------------------------------------------------------------
 // The choice (see the top).
 
-/** GL_FILES in `dir`, checked and hashed, or null when either is missing. */
-async function glDir(dir: string): Promise<PageGl | null> {
-	const [mjs, wasm] = GL_FILES.map((f) => path.join(dir, f)) as [string, string];
-	if (!(await isFile(mjs)) || !(await isFile(wasm))) return null;
+/** The files of `a` in `dir`, checked and hashed, or null when one is missing. */
+async function gxDir(a: GxArtifact, dir: string): Promise<PageArtifactFiles | null> {
+	const paths = a.files.map((f) => path.join(dir, f));
+	for (const f of paths) if (!(await isFile(f))) return null;
 	const h = createHash("sha256");
-	for (const f of [mjs, wasm]) {
+	for (const [i, f] of paths.entries()) {
 		const bytes = new Uint8Array(await readFile(f));
-		checkGlFile(path.basename(f), bytes, rel(f));
+		const problem = gxFileProblem(a, a.files[i]!, bytes);
+		if (problem) throw new Error(`${rel(f)}: ${problem}`);
 		h.update(bytes);
 	}
-	return { mjs, wasm, sha256: h.digest("hex") };
+	return { paths, sha256: h.digest("hex") };
 }
 
-/** The page's GL renderer (see the top): KW_GL, else a local kernel's vendor/build/gl-wasm/, else the release's. */
-async function withGl(s: PageSource): Promise<PageSource> {
-	const kg = process.env.KW_GL;
-	if (kg === "0") return { ...s, gl: null, glWhy: "KW_GL=0" };
-	if (kg) {
-		const gl = await glDir(path.resolve(kg));
-		if (!gl) throw new Error(`KW_GL=${kg}: no ${GL_FILES.join(" and ")} there (gl/wasm/build.sh)`);
-		return { ...s, gl, glWhy: `KW_GL=${kg}` };
+/** Where the page gets `a` from (see the top): its variable, else a local kernel's vendor/build, else the release. */
+async function gxArtifact(a: GxArtifact, s: PageSource): Promise<PageArtifact> {
+	const given = process.env[a.pageEnv];
+	if (given === "0") return { local: null, why: `${a.pageEnv}=0` };
+	if (given) {
+		const local = await gxDir(a, path.resolve(given));
+		if (!local) throw new Error(`${a.pageEnv}=${given}: no ${a.files.join(" and ")} there (${a.build})`);
+		return { local, why: `${a.pageEnv}=${given}` };
 	}
-	if (s.kernel.tag !== "local") return s;
-	const gl = await glDir(LOCAL_GL);
-	return { ...s, gl, glWhy: gl ? `a local build in ${rel(LOCAL_GL)}` : `no ${rel(LOCAL_GL)}${GL_FILES[0]} (gl/wasm/build.sh)` };
+	if (s.kernel.tag !== "local") return s.gx[a.key];
+	const local = await gxDir(a, path.join(ROOT, a.dir));
+	return { local, why: local ? `a local build in ${a.dir}` : `no ${a.dir}/${a.files[0]} (${a.build})` };
 }
 
-/** VK_FILE in `dir`, checked and hashed, or null when it is missing. */
-async function vkDir(dir: string): Promise<PageVk | null> {
-	const wasm = path.join(dir, VK_FILE);
-	if (!(await isFile(wasm))) return null;
-	const bytes = new Uint8Array(await readFile(wasm));
-	checkWasm(bytes, rel(wasm));
-	return { wasm, sha256: sha256(bytes) };
+/** The page's graphics artifacts. */
+async function withGx(s: PageSource): Promise<PageSource> {
+	const gx = { ...s.gx };
+	for (const a of GX_ARTIFACTS) gx[a.key] = await gxArtifact(a, s);
+	return { ...s, gx };
 }
 
-/** The page's Vulkan translator (see the top): KW_VK, else a local kernel's vendor/build/vk/, else the release's. */
-async function withVk(s: PageSource): Promise<PageSource> {
-	const kv = process.env.KW_VK;
-	if (kv === "0") return { ...s, vk: null, vkWhy: "KW_VK=0" };
-	if (kv) {
-		const vk = await vkDir(path.resolve(kv));
-		if (!vk) throw new Error(`KW_VK=${kv}: no ${VK_FILE} there (vk/naga/build.sh)`);
-		return { ...s, vk, vkWhy: `KW_VK=${kv}` };
+/** `file` as the Wine apps' programs, hashed as it is now, or null when it is missing. */
+export async function programsFile(file: string): Promise<PagePrograms | null> {
+	return (await isFile(file)) ? { file, size: (await stat(file)).size, sha256: await fileSha256(file) } : null;
+}
+
+/** The Wine apps' programs (see the top): KW_WINE_PROGRAMS, else built here. */
+async function withWinePrograms(s: PageSource): Promise<PageSource> {
+	const kw = process.env.KW_WINE_PROGRAMS;
+	if (kw === "0") return { ...s, winePrograms: null, wineProgramsWhy: "KW_WINE_PROGRAMS=0" };
+	if (kw) {
+		const winePrograms = await programsFile(path.resolve(kw));
+		if (!winePrograms) throw new Error(`KW_WINE_PROGRAMS=${kw}: no such file (guest/wine/programs.sh)`);
+		return { ...s, winePrograms, wineProgramsWhy: `KW_WINE_PROGRAMS=${kw}` };
 	}
-	if (s.kernel.tag !== "local") return s;
-	const vk = await vkDir(LOCAL_VK);
-	return { ...s, vk, vkWhy: vk ? `a local build in ${rel(LOCAL_VK)}` : `no ${rel(LOCAL_VK)}${VK_FILE} (vk/naga/build.sh)` };
+	const slow = setTimeout(() => log("building the Windows programs of the Wine apps (guest/wine/programs.sh; the first time it downloads an 87 MB toolchain; KW_WINE_PROGRAMS=0 does without)"), 1000);
+	const failed = await new Promise<string>((done) => {
+		execFile("bash", [`${ROOT}guest/wine/programs.sh`, WINE_PROGRAMS], { maxBuffer: 1 << 26 }, (e, out, err) => done(e ? `${err}\n${out}\n${e.code === "ENOENT" ? "no bash" : ""}`.trim() || e.message : ""));
+	});
+	clearTimeout(slow);
+	if (!failed) return { ...s, winePrograms: await programsFile(WINE_PROGRAMS), wineProgramsWhy: "built from source" };
+	log(`warning: the Windows programs were not built (guest/wine/programs.sh), so the page dims the apps that run them:\n${failed.split("\n").slice(-12).join("\n")}`);
+	return { ...s, winePrograms: null, wineProgramsWhy: "guest/wine/programs.sh failed, above" };
 }
 
 async function choose(): Promise<PageSource> {
@@ -528,7 +565,7 @@ async function choose(): Promise<PageSource> {
 }
 
 const describe = (s: PageSource) => `${s.kernel.tag === "local" ? "a local build" : `release ${s.kernel.tag}`}${s.remote ? " (mirror)" : ""}, Linux ${s.linux || "?"}; ` +
-	s.distros.map((d) => `${d.name} ${mib(d.size)}`).join(", ") + `; GL renderer: ${s.gl || s.remote?.gl ? "yes" : "none"}; Vulkan translator: ${s.vk || s.remote?.vk ? "yes" : "none"}`;
+	s.distros.map((d) => `${d.name} ${mib(d.size)}`).join(", ") + `${GX_ARTIFACTS.map((a) => `; ${a.what}: ${s.gx[a.key].local || s.remote?.gx[a.key] ? "yes" : "none"}`).join("")}; Windows programs: ${s.winePrograms ? "yes" : `none (${s.wineProgramsWhy}; most of the Windows apps are dimmed)`}`;
 
 let once: Promise<PageSource> | undefined;
 
@@ -537,7 +574,7 @@ let once: Promise<PageSource> | undefined;
  * dev server's; once per process; see the top). It logs the choice.
  */
 export function pageSource(dev: boolean): Promise<PageSource> {
-	return (once ??= choose().then(withGl).then(withVk).then((s) => {
+	return (once ??= choose().then(withGx).then(withWinePrograms).then((s) => {
 		if (!s.remote) for (const d of s.distros) d.url = `/distros/${dev ? path.basename(d.file) : servedName(d)}`;
 		if (dev) log(`${describe(s)} (${s.why})`);
 		else {
@@ -553,8 +590,12 @@ export function pageSource(dev: boolean): Promise<PageSource> {
 				log(`  base: ${rel(s.base)}`);
 				for (const d of s.distros) log(`  ${d.url} <- ${rel(d.file)}${d.imageId ? ` (${d.imageId})` : ""}`);
 			}
-			log(`  GL renderer: ${s.gl ? `${rel(path.dirname(s.gl.mjs))}/ (${s.glWhy})` : s.remote?.gl ? `${s.remote.gl} (${s.glWhy})` : `none (${s.glWhy})`}`);
-			log(`  Vulkan translator: ${s.vk ? `${rel(s.vk.wasm)} (${s.vkWhy})` : s.remote?.vk ? `${s.remote.vk} (${s.vkWhy})` : `none (${s.vkWhy})`}`);
+			for (const a of GX_ARTIFACTS) {
+				const { local, why } = s.gx[a.key], remote = s.remote?.gx[a.key];
+				const from = local ? (a.files.length > 1 ? `${rel(path.dirname(local.paths[0]!))}/` : rel(local.paths[0]!)) : remote;
+				log(`  ${a.what}: ${from ? `${from} (${why})` : `none (${why})`}`);
+			}
+			log(`  Windows programs: ${s.winePrograms ? `${rel(s.winePrograms.file)} (${s.wineProgramsWhy})` : `none (${s.wineProgramsWhy})`}`);
 			log(line);
 		}
 		return s;

@@ -5,7 +5,7 @@
 // (xkms.ts; Debian). Not a Wayland window: the GLFW that LWJGL bundles is
 // X11 only, and the page's Xwayland (xwl.ts) has no GPU GL. Version 1.16.5 by default: the
 // last that runs on OpenGL 2 (1.17 and later ask for a 3.2 core profile,
-// and guest GL offers 2.1, .agents/gl.md). Mojang ships no aarch64
+// and guest GL offers 2.1, graphics/.agents/gl.md). Mojang ships no aarch64
 // natives for it, so portablemc swaps in LWJGL 3.3.1 (--lwjgl), which has
 // them; Debian's OpenJDK 21 runs it (Mojang's Java runtimes are x86 only).
 // The game, its libraries and assets come from Mojang's servers on the
@@ -16,7 +16,7 @@ import type { TerminalApp } from "../types.ts";
 import { X_KMS_PACKAGES, X_KMS_SH } from "../xkms.ts";
 
 const README = `Minecraft: Java Edition through portablemc, on X in the Display window.
-It runs Minecraft 1.16.5: guest GL is OpenGL 2.1 and 1.17 and later need 3.2.
+It runs Minecraft 1.16.5: guest GL is OpenGL 3.1 and 1.17 and later need 3.2.
 Turn guest GL on first (Options); without it X has no DRM device to start on.
 
 The first start downloads the game from Mojang (a few hundred MiB, ~/.minecraft)

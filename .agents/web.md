@@ -134,14 +134,16 @@ attaches by URL and reads lazily with Range requests (the SDK's
 server starts or a page build begins (the `unkernel:build-info` plugin's
 `config` hook in `vite.config.ts`, before anything is served or built), and
 logs which and why (a build between two lines of `=`). Building or
-deploying the page needs no kernel toolchain.
+deploying the page needs no kernel toolchain (but one for the Wine apps'
+programs, which it fetches: below).
 
 - The source, in this order:
   1. `KW_KERNEL=<file>` and/or `KW_DISTROS=<dir>` (relative to `web/`):
      that base bundle and the images in that directory (`<name>.erofs`, or
      `<name>.ext4` where there is no `.erofs`; `distros.json` there gives
      image ids), the other part from the local build, whatever `KW_LOCAL`
-     says.
+     says. `KW_WINE_PROGRAMS=<file>` is a ready file of the Wine apps'
+     programs (below), `KW_WINE_PROGRAMS=0` none, with any source.
   2. A local build, when one may be used: `KW_LOCAL=1` forces it,
      `KW_LOCAL=0` forbids it, and by default it is used unless `CI` or
      `VERCEL` is set (a deploy or CI build has no `vendor/` and must ship
@@ -165,7 +167,7 @@ deploying the page needs no kernel toolchain.
   addresses, `*.vercel.app`). The kernels and the Vulkan translator are
   their `.wasm.gz` (the mirror sends files as they are; the SDK gunzips a
   body that starts with gzip's magic, `js/core/load.ts`), the GL renderer
-  and the images as they are, and nothing goes into the output;
+  and the images as they are, and none of them goes into the output;
   `page.json`'s ABI must be this checkout's. The GitHub API gives the
   newest release (60 requests an hour per IP without `GITHUB_TOKEN` or
   `GH_TOKEN`; on any API failure the build follows `github.com`'s
@@ -181,6 +183,24 @@ deploying the page needs no kernel toolchain.
   then (CI, Vercel, `KW_LOCAL=0`) fails (or give `KW_KERNEL` and
   `KW_DISTROS`, `KW_LOCAL=1` or a matching `KW_KERNEL_RELEASE`). A
   release changes a deployed page only once the page is rebuilt.
+- The Wine apps' programs (`virtual:unkernel-kernel`'s `winePrograms`, `{url,
+  size, sha256}` or null; Wine itself is the apps' `tree`, below) are made by
+  the page's build and by the dev server when it starts, from source and
+  with any kernel, a release's too: no release has them. Both run
+  `guest/wine/programs.sh`, which does nothing when its output is of these
+  sources (0.05 s), else takes about 15 s, and the first time downloads 87
+  MB (llvm-mingw, Dear ImGui, Vulkan headers, all from github.com) into
+  `vendor/`, where the toolchain takes 620 MB. It needs an x86-64 Linux with
+  bash, curl, tar, gzip and xz or bsdtar, and nothing else of `vendor/`. The
+  file is `vendor/build/wine/wine-programs.bin`; on Vercel
+  `.vercel/cache/unkernel/wine-programs.bin`, a directory that Vercel's build
+  cache keeps, so only a deploy after a change to the sources (or without
+  the cache) builds it. The dev server serves it at
+  `/_wine/wine-programs.bin`, a build emits it as `/assets/wine-programs-<16
+  hex digits of its sha256>.bin` on the page's own origin. When the script
+  fails (offline, another platform) the build goes on, as it does without the
+  GL renderer or the Vulkan translator: the log has the error, and the apps
+  with `needs.winPrograms` (all but Wine and Doom) are dimmed with the reason.
 - The kernel's URLs (`virtual:unkernel-kernel`'s `kernelUrl` and
   `kernelSmpUrl`, which `src/sdk.ts` exports): `baseSplit()` takes the
   SMP patch section off the bundle: the UP kernel is the bundle without it
@@ -286,10 +306,10 @@ deploying the page needs no kernel toolchain.
     Alpine 2 requests, 4.1 MiB (0.36 s), then 1 on the network (304) and 1
     from the cache (0.34 s). The dev server: the same counts (Debian's
     second load 0.67 s).
-- The guest GL renderer (`virgl.mjs` and `virgl.wasm`, gl/wasm; Guest GL,
-  below), optional, picked with the kernel (`withGl()` in
+- The guest GL renderer (`virgl.mjs` and `virgl.wasm`, graphics/virgl/wasm; Guest GL,
+  below), optional, picked with the kernel (`withGx()` in
   `web/scripts/kernel.ts`): `KW_GL=<dir>` (`KW_GL=0`: none), else with a
-  local kernel `vendor/build/gl-wasm/` (`gl/wasm/build.sh`), else the
+  local kernel `vendor/build/gl-wasm/` (`graphics/virgl/wasm/build.sh`), else the
   release's on the mirror (`page.json`'s `gl`; none there, and the page
   builds without GL). The build log's `GL renderer:` line says which. `virtual:unkernel-kernel`'s
   `glUrl` (null without one; `src/sdk.ts` passes it to `webKernel()`):
@@ -297,7 +317,7 @@ deploying the page needs no kernel toolchain.
   both files emitted under fixed names into
   `/assets/virgl-<16 hex digits of their sha256>/` (virgl.mjs loads
   `./virgl.wasm` next to itself, so neither may be renamed alone); the dev
-  server answers `/_gl/virgl.mjs` and `/_gl/virgl.wasm` itself (`serveGl()` in `scripts/kernel-plugin.ts`,
+  server answers `/_gl/virgl.mjs` and `/_gl/virgl.wasm` itself (`serveFiles()` in `scripts/kernel-plugin.ts`,
   `no-cache` with an ETag, untransformed: Vite would rewrite the module).
   Either is fetched only by a load with GL on, on the guest's first GL use
   (the SDK imports the module then; Guest GL, below).
@@ -419,7 +439,7 @@ deploying the page needs no kernel toolchain.
   `vm.updateDisplaySize()` 300 ms after the last change: the window
   resized or maximized, the page resized, full screen, rotation), a
   hotplug with the new preferred mode; the canvas follows the mode the
-  guest then sets (gl.md, Display size). While the Display window has the
+  guest then sets (graphics/.agents/gl.md, Display size). While the Display window has the
   focus and a program has the evdev keyboard open, keys go to it; other
   windows keep theirs. With the tablet open the pointer goes there as
   absolute positions and nothing locks; this wins when both mice are open.
@@ -1110,14 +1130,14 @@ The Guest GL option (`?gl=`, the `#opt-gl` box in Settings' Display and
 sound; on by default on Debian where the display is: `?gl=0` turns it off, `?display=0` too
 unless `?gl=1`; config.ts `glDefault()`, saved only where it differs)
 boots with the SDK's `createKernel({ gl: true, gpu: true })` (js.md, Guest
-GL, virtio-gpu 3D; gl.md, The DRM path): the guest's Mesa renders through
+GL, virtio-gpu 3D; graphics/.agents/gl.md, The DRM path): the guest's Mesa renders through
 virglrenderer compiled to wasm on a WebGL2 context of the page's thread (in
 worker mode too: vsock and the renderer are served there), through the
 virtio-gpu device's `/dev/dri` (stock Mesa, no variables; a KMS client's
 frames go to the display from the renderer's texture, `drawFrame()` in
 Display.tsx) or the vtest link (frames come back to the guest by readback).
 The renderer (`virgl.mjs`, `virgl.wasm`) is fetched and started only on
-the guest's first GL use (gl.md, Loading on first use), so a visitor who
+the guest's first GL use (graphics/.agents/gl.md, Loading on first use), so a visitor who
 never runs a GL program fetches nothing of it; before the boot the SDK
 only tries a WebGL2 context (a few ms). `?glload=eager` (this load's URL
 only) loads it before the boot (`gl: { eager: true }`). `?gpu=0` (this
@@ -1154,7 +1174,7 @@ out, so the guest has the vtest link alone, for comparison.
   (`vm.gl.stats.renderer`) where a frame's time went in the renderer over
   the last 2 s with readbacks (`glFrameTimes()`: per readback, time parked
   in busy waits, reading back, issuing GL, uploading; how busy waits were
-  answered; gl.md, Stats), and with the device its counters
+  answered; graphics/.agents/gl.md, Stats), and with the device its counters
   (`vm.gl.stats.gpu`, `gpuFrames()`: presents a second and parks over the
   last 2 s, then in all presents, commands, fenced commands parked and the
   time parked, readbacks, errors). `?glwait=strict` passes `gl: { strictWaits:
@@ -1170,7 +1190,7 @@ out, so the guest has the vtest link alone, for comparison.
   toast, not fatal. A lost WebGL2 context (status "lost", or
   `stats.gpu.contextLost`) is a warning row "WebGL context lost": the GL
   programs that were running fail and must be restarted, the next one
-  gets a new renderer, no reload (gl.md, Context loss); "loading" while
+  gets a new renderer, no reload (graphics/.agents/gl.md, Context loss); "loading" while
   that renderer is made, then the ready row again, whose note counts the
   losses and new renderers.
 - A suspended session records GL with the device options (`gl` and `gpu`
@@ -1184,18 +1204,18 @@ out, so the guest has the vtest link alone, for comparison.
   boots fresh with this load's own (`dropSessionGl()`). So a session saved
   before GL was on by default resumes as it was, and a fresh boot uses the
   options. The renderer being loaded or not changes nothing in a session
-  (gl.md, Loading on first use). The SDK refuses a snapshot while the
+  (graphics/.agents/gl.md, Loading on first use). The SDK refuses a snapshot while the
   device holds resources or 3D contexts that submitted commands (a running
-  GL program or KMS client; gl.md, The DRM path), before the guest parks, and Suspend then says that a program is
+  GL program or KMS client; graphics/.agents/gl.md, The DRM path), before the guest parks, and Suspend then says that a program is
   using the GPU and to quit it (`refusal()`, boot.ts; the same text in
   the auto-suspend and Pause notes). The renderer's state is not saved: a
   resume ends the guest's GL clients, and the forwarder relinks by itself
-  (gl.md, unkernel).
+  (graphics/.agents/gl.md, unkernel).
 - Trying it: `sudo apt-get install mesa-utils libegl-mesa0 libgles2` and
   `eglinfo -B -p gbm` (with the device; `-p surfaceless` either way: the
   GLES renderer must be `virgl (<the WebGL2 renderer>)`); KMS clients on
   the display: `sudo apt-get install kmscube glmark2-es2-drm`, each with a
-  stdin that stays open (gl.md, The DRM path: `mkfifo /tmp/h; exec
+  stdin that stays open (graphics/.agents/gl.md, The DRM path: `mkfifo /tmp/h; exec
   3<>/tmp/h; kmscube <&3`, `glmark2-es2-drm --visual-config
   red=8:green=8:blue=8:alpha=0 <&3`); X with glamor on the device: `sudo
   apt-get install xserver-xorg-core xserver-xorg-input-evdev
@@ -1204,19 +1224,19 @@ out, so the guest has the vtest link alone, for comparison.
   Xorg :0 -config kw-kms.conf -nolisten tcp &`, then `DISPLAY=:0
   glxgears`; after the page resized, `xrandr; xrandr --output Virtual-1
   --auto` (x11-xserver-utils; X hears no hotplug without udev; the X +
-  glamor app's start.sh, `apps/xkms.ts`, follows by itself: gl.md, Display size). Without the device (`?gpu=0`) X runs on kwfb (kernel/guest.md,
+  glamor app's start.sh, `apps/xkms.ts`, follows by itself: graphics/.agents/gl.md, Display size). Without the device (`?gpu=0`) X runs on kwfb (kernel/guest.md,
   X.Org on the framebuffer: `xserver-xorg-video-fbdev`, `sudo Xorg :0
   -nolisten tcp &`) and GL clients on it go through the vtest link,
   reading each frame back; for frame rates without the display,
   `sudo apt-get install xvfb xauth glmark2-es2-x11` and `xvfb-run -a -s
   "-screen 0 640x480x24" glmark2-es2`. Installed packages live in Debian's
   upper layer on the data disk (data-disk.md).
-- Checked 2026-11-21 with `test/gl/page-check.mjs --suspend` (testing.md):
+- Checked 2026-11-21 with `graphics/test/virgl/page-check.mjs --suspend` (testing.md):
   the dev server, headless Chromium (Playwright's) on SwiftShader, the
   default URL (GL on by default, no request for the renderer until the
   first GL program; suspend and resume before GL use; Suspend refused
   while kmscube runs; a session saved with `?gl=0` resumed with GL off),
-  worker mode, one CPU, `?data=0`, the device (gl.md, The page); and with
+  worker mode, one CPU, `?data=0`, the device (graphics/.agents/gl.md, The page); and with
   the default CPU count (`--cpus 0`: 4 CPUs here), eglinfo and kmscube on
   the device. Not checked: X on
   kwfb with virgl (`?gpu=0`; a picture on the page's display, its frame
@@ -1228,7 +1248,7 @@ out, so the guest has the vtest link alone, for comparison.
 
 The Guest Vulkan option (`?vk=`, the `#opt-vk` box in Settings' Display
 and sound, under Guest GL; on by default, saved only as `vk=0`) boots with
-the SDK's `createKernel({ vk: true })` (vk.md): the base's ICD
+the SDK's `createKernel({ vk: true })` (graphics/.agents/vk.md): the base's ICD
 (`/usr/lib/kw/libvulkan_kw.so`) talks over vsock port 1018 to a renderer on
 the page thread's WebGPU, in worker mode too. Nothing of it (the
 renderer's chunks and `kwvk-naga.wasm`) is fetched before the guest's
@@ -1247,11 +1267,11 @@ external buffer), else as wl_shm windows (frames read back).
   note say why and the launcher's Vulkan apps are disabled. Sessions record nothing of it: the
   command line is the same, and the renderer is not in snapshots (a resume
   resets the guest's Vulkan links).
-- The translator is picked like the GL renderer (`withVk()` in
+- The translator is picked like the GL renderer (`withGx()` in
   `web/scripts/kernel.ts`): `KW_VK=<dir>` (`KW_VK=0`: none), else with a
-  local kernel `vendor/build/vk/kwvk-naga.wasm` (`vk/naga/build.sh`), else
+  local kernel `vendor/build/vk/kwvk-naga.wasm` (`graphics/kwvk/naga/build.sh`), else
   the release's `kwvk-naga.wasm.gz` on the mirror (`page.json`'s `vk`). The dev server answers
-  `/_vk/kwvk-naga.wasm` (`serveGl()`), a build emits
+  `/_vk/kwvk-naga.wasm` (`serveFiles()`), a build emits
   `/assets/kwvk-naga-<16 hex digits of its sha256>.wasm`;
   `virtual:unkernel-kernel`'s `vkShaderUrl`, which `src/sdk.ts` passes to
   `webKernel()`. The build log's `Vulkan
@@ -1283,7 +1303,7 @@ external buffer), else as wl_shm windows (frames read back).
   download, 880 KiB installed) and the Xwayland packages (`xwl.ts`): the
   demos are xcb only, so each window is a window of the page through
   xwayland-satellite, its frames read back and put with XPutImage
-  (vk.md, Presentation). vkd3d makes four pipelines at start-up that WebGPU cannot
+  (graphics/.agents/vk.md, Presentation). vkd3d makes four pipelines at start-up that WebGPU cannot
   run (texel buffers, 1D-array storage images) and the demos never bind:
   kwvk prints a "cannot run on WebGPU" line for each, and the row counts
   them as renderer errors; the README they print first says these are
@@ -1296,6 +1316,17 @@ external buffer), else as wl_shm windows (frames read back).
   within seconds of its click (it presents a few frames, then waits for
   events: no frame rate in the row); both pictures as on lavapipe, no
   device lost.
+- The Windows folder (`apps/windows/`, Debian; `needs.wine`, `wayland`,
+  `net`, and `vk` for those on guest Vulkan): Windows programs in Wine, on
+  `apps/wine.ts`, which has the packages (76 on a fresh disk), Wine
+  itself, shared by the apps (a `tree` in `~/.local/share/kw-wine`), and
+  `wine.sh`, which binds it to `/opt/wine`, makes the prefix and starts the
+  program on the relay's Xwayland (or `WSI=wayland`). Wine (a shell, Notepad
+  open), one program as arm64, x86-64 and i386 at once, Chocolate Doom's
+  Windows build with Freedoom (both fetched from their GitHub releases
+  through the mirror), Dear ImGui, and a cube each on Direct3D 8 (32-bit), 9, 11 and 12, the last on guest Vulkan,
+  the others on guest GL, 9 and 11 also with DXVK on guest Vulkan. What works, and the numbers: wine.md, On the page.
+  `test/wine/page-check.mjs` clicks them all.
 - The llama.cpp app (`apps/agents/llama.ts`, in the AI folder, described at its top; a Terminal
   window of its own): a language model with every layer on kwvk. The
   installer puts in `libvulkan1 vulkan-tools libgomp1 libssl3t64 curl
@@ -1311,12 +1342,12 @@ external buffer), else as wl_shm windows (frames read back).
   model has no chat template), `TURNS=1` a story the user continues a
   turn at a time, and a model with a template chats.
   `MODEL=stories15M|PATH|URL` picks another GGUF; quantized ones run too
-  (2026-11-24; mixture-of-experts models abort: vk.md, Unsupported). Only
+  (2026-11-24; mixture-of-experts models abort: graphics/.agents/vk.md, Unsupported). Only
   llama's errors and timings reach the terminal (the rest is in
   `llama.log`), and a refused shader or a lost device gets a one-line
   hint. Nothing to deploy for it: both downloads come from their
   upstreams, but the release build's shaders need the translator's
-  member-decoration rule (vk.md, Translator), so a page whose
+  member-decoration rule (graphics/.agents/vk.md, Translator), so a page whose
   `kwvk-naga.wasm` predates it loses the device at llama's first submit.
   Driven by a scratch harness on 2026-11-24 (the tile clicked on the dev
   server, headless Chromium on SwiftShader, one CPU, the prepared disk):
@@ -1383,7 +1414,7 @@ external buffer), else as wl_shm windows (frames read back).
     template this model does not know.
   - The chat models run on SwiftShader too, at a token every few seconds
     or slower. Checked 2026-11-24 with llama.cpp b12651's own Vulkan build
-    (x86-64, natively through `test/vk/relay.mjs` on SwiftShader,
+    (x86-64, natively through `graphics/test/kwvk/relay.mjs` on SwiftShader,
     `llama-completion -ngl 99 --temp 0`; Ollama's GGUFs): `qwen3:0.6b` and
     `qwen3.5:0.8b`'s Q8_0 weights with every layer on kwvk, no pipeline
     refused, 2 graph splits (only the token embeddings' lookup on the
@@ -1501,7 +1532,7 @@ external buffer), else as wl_shm windows (frames read back).
   says so when the download fails. `ue.sh` runs the game as the user: an
   x86-64 one with amd64 libraries from multiarch, on the kernel's x86 front
   end (x64.md; a box64 entry of
-  binfmt_misc off while it runs, the Debian image's x86-64 ICD
+  binfmt_misc off while it runs, the kw layer's x86-64 ICD
   `/usr/lib/kw/x86_64` named with `VK_DRIVER_FILES`) where both are there,
   else on box64 (`KW_X86=auto|native|box64`); SDL on Wayland, or X through
   `xwl.sh` (`WSI=x11`; Chrono Leap's SDL has no Wayland driver). IslandScene
@@ -1512,10 +1543,10 @@ external buffer), else as wl_shm windows (frames read back).
   the SPIR-V its package lacks, taken from DDNet's x86-64 release (42 MiB,
   the guest's curl) on its first start, on a loopback server as Teeworlds.
   None of the three has been run on the page (2026-12-15).
-- The page needs a base bundle with the ICD (vk.md). `test/vk/page-check.mjs`:
+- The page needs a base bundle with the ICD (graphics/.agents/vk.md). `graphics/test/kwvk/page-check.mjs`:
   the dev server on a free port with `KW_KERNEL=$KW_BUILD/vk/base/unkernel.wasm`
   where it exists (`--kernel FILE`; `--built`: web/.output, whose kernel
-  the build took), the Playwright Chromium with the WebGPU flags (vk.md,
+  the build took), the Playwright Chromium with the WebGPU flags (graphics/.agents/vk.md,
   Testing), the prepared disk `$KW_BUILD/vk/debian-vk.img` imported (as the
   `.kwsparse.gz` next to it, made once; `--fresh`: apt instead), the
   default URL; checks the option on by default with the renderer idle and
@@ -1534,7 +1565,7 @@ external buffer), else as wl_shm windows (frames read back).
   `--shots DIR`). A reload of the page during the checks (the
   dev server reloads it when a source in the tree changes, which ends the
   VM) makes the run "could not run" (exit 2), not a failure.
-- Checked 2026-11-24 with `test/vk/page-check.mjs`, one CPU, a base built
+- Checked 2026-11-24 with `graphics/test/kwvk/page-check.mjs`, one CPU, a base built
   with the ICD (Vulkan 1.2; `KW_BASE_OUT` and `kernel/tools/bundle.mjs`,
   with the SMP patch): worker mode and `--inline` with `--disk
   debian-vk-apps.img` pass (vulkaninfo apiVersion 1.2.314; the translator
@@ -1543,7 +1574,7 @@ external buffer), else as wl_shm windows (frames read back).
   gtk4-demo's 828x598 with GTK's Vulkan renderer drawing, non-blank); and
   `--built` (that base as the local bundle, the default disk). Two earlier
   `--inline` failures came from the dev server reloading the page for
-  another session's edit of `js/core/vk-host.ts`. The built server sends
+  another session's edit of `graphics/js/vk-host.ts`. The built server sends
   the translator as `application/wasm`, br-compressed, immutable. Also
   2026-11-24, the default disk, the image's relay (wland
   0.1.0-261124-3c987e5): worker mode and `--inline`, vkcube by external
@@ -1761,7 +1792,7 @@ answered at the kernel's next yield.
   relay started at boot resumes as it was (its relay, started by `wland`,
   dials at once and the page loads wland).
 - **GL apps by GPU resource** (`gpuSource()`): with guest GL's virtio-gpu
-  device (gl.md, The DRM path) the relay starts with
+  device (graphics/.agents/gl.md, The DRM path) the relay starts with
   `--dmabuf virtgpu:/dev/dri/renderD128` where that node exists and the
   relay has the mode (`dmabuf:virtgpu` in `--version`, else its `--help`;
   0.1.0 has not), with `--no-fence-wait` where it has that, and the page gives
@@ -1777,7 +1808,7 @@ answered at the kernel's next yield.
   `release` closes. After a lost WebGL2 context `image()` gives null for
   the buffers of the GL clients that ran then (restart them); the relay's
   own context never submitted, so the new renderer makes it again, and GL
-  clients started after the loss show (gl.md, Context loss). Without the source wland leaves linux-dmabuf out, also
+  clients started after the loss show (graphics/.agents/gl.md, Context loss). Without the source wland leaves linux-dmabuf out, also
   in front of a relay with `--dmabuf`, and GL apps render in software
   (llvmpipe) into wl_shm buffers like any app: GL off (no render node, no
   flag), `?gpu=0` (the vtest link: with `GALLIUM_DRIVER=virpipe
@@ -1805,7 +1836,7 @@ answered at the kernel's next yield.
   `external-buffers` (the pinned release's relay does not: Vulkan windows
   then come by readback), and wland then offers
   `wland_external_buffer_manager_v1`; the kw ICD names each swapchain image
-  by an id instead of sending its pixels (vk.md, Presentation), and
+  by an id instead of sending its pixels (graphics/.agents/vk.md, Presentation), and
   `resolveExternal()` is `vm.vk.externalImage(ref)`: an ImageBitmap copied
   from the image's GPUTexture on the Vulkan renderer's device, synchronous
   (a promise would stall every window of the link), null for an id no
@@ -1820,8 +1851,8 @@ answered at the kernel's next yield.
   B8G8R8X8 only (no R8G8B8A8 one), so ARGB8888 with alpha and XRGB8888
   without, always with the LINEAR modifier (0), never y_invert, plane
   offset 0, stride width x 4. GTK 4.18 draws with GskGLRenderer (its default;
-  `GSK_RENDERER=vulkan` uses guest Vulkan, vk.md), which needed renderer
-  patch 14 (gl.md, Patches).
+  `GSK_RENDERER=vulkan` uses guest Vulkan, graphics/.agents/vk.md), which needed renderer
+  patch 14 (graphics/.agents/gl.md, Patches).
 - One wland release on both sides: the npm version in `web/package.json`
   and the relay's `WLANDR_VERSION` (guest/distro/debian/pins.sh) change
   together (the link protocol is theirs). The relay comes with the Debian
@@ -1995,7 +2026,7 @@ answered at the kernel's next yield.
   worker mode on 4 CPUs, `debian-disk.mjs --firefox`): WebRender on
   virgl, its window by GPU resource (ARGB8888, one buffer reused, as wland
   releases it after the image), renders a page since renderer patch 15
-  (gl.md, Patches; before, the window stayed fully transparent and the
+  (graphics/.agents/gl.md, Patches; before, the window stayed fully transparent and the
   guest's kernel flooded with failed transfers). 512
   MiB is too little: the guest thrashes (about 20 MiB left, half the CPU
   time in I/O wait) and the first page takes minutes; with 2 GiB (the
@@ -2029,7 +2060,7 @@ answered at the kernel's next yield.
   as `libEGL.so.1` (without them the GPU process cannot start;
   `/etc/chromium.d/kw-wayland` then prints the apt-get line where the
   render node is; `libgles2` is not needed). And the renderer needs
-  multisampling (gl.md, patch 17): Chromium's ANGLE (its GL backend on
+  multisampling (graphics/.agents/gl.md, patch 17): Chromium's ANGLE (its GL backend on
   the native EGL, `gl=egl-angle,angle=opengl`) offers OpenGL ES 3.0 only
   where each required colour and depth format takes 4 samples, and
   Chromium 156 asks for ES 3.0 and nothing less. Before the patch the
@@ -2701,7 +2732,17 @@ API (`kw-files-v1`), then pushes it with one `vm.exec()` (through a
 not fatal, so the app's script checks the file itself and downloads it
 when it is missing (Ubuntu does). A `bundle` is many files fetched so,
 each from its `mirror` (a CORS site, `fetch()`) first when it names one
-(VLC). On 2026-11-15 (Node, the default Wisp
+(VLC). A `tree` (Wine) is a directory that the page makes out of byte
+ranges of others' `.tar.gz` files, by a recipe (`src/picked.ts`): it fetches
+six ranges at once from a server with CORS and Range, inflates them with
+`DecompressionStream`, checks each file's SHA-256 and streams tars into
+`DIR.part` (then a `pack` of the page's own files), renamed to `DIR` when all is there. Its failure is the
+install's (Retry): the app cannot run without it. The ranges stay in the
+Cache API, so a retry fetches only what is missing. The release mirror
+serves any GitHub repository's releases so, but only to the
+project's origins (unkernel.dev, www.unkernel.dev and localhost do, others
+get 403; 2026-12-30). On
+2026-11-15 (Node, the default Wisp
 server) the riscv64 Ubuntu Base tarball (31 MB) took 1.5 to 4.4 s to
 fetch and 0.2 s to push; the arm64 26.10 one (35 MB) took 0.3 s to push
 (Node SDK, 2026-11-18). Launch failures are toasts. The installer is
@@ -2796,7 +2837,8 @@ installs come from the data disk on later tours. `KW.showcase` has
   Elsewhere, `NITRO_PRESET=vercel pnpm build:web` produces the same for
   `vercel deploy --prebuilt`. Vercel's build sets `VERCEL`, so it takes
   the newest release: deploy only after a release with this layout
-  (unkernel.wasm, distros.json, the images) exists. The images are about
+  (unkernel.wasm, distros.json, the images) exists. It also builds the Wine
+  apps' programs, about 20 s the first time (above). The images are about
   77 MB of static files (alpine 4.0, debian 72.6 MB).
 - A LAN `http://` page is not a secure context: no clipboard API, no
   `deviceMemory`, no Web Locks, and no cross-origin isolation. It still
